@@ -1,0 +1,21 @@
+# Build output
+bin/
+obj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+
+# NuGet packages
+packages/
+*.nupkg
+
+# Compiled files
+*.dll
+*.exe
+*.pdb
+*.cache
+
+# Test results
+TestResults/

@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <ProjectGuid>{D4E5F6A7-B8C9-40DA-E2F3-A4B5C6D7E8F9}</ProjectGuid>
+    <OutputType>Exe</OutputType>
+    <AppDesignerFolder>Properties</AppDesignerFolder>
+    <RootNamespace>DocumentLocator.Service</RootNamespace>
+    <AssemblyName>DocumentLocator.Service</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <FileAlignment>512</FileAlignment>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <OutputPath>bin\Debug\</OutputPath>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <OutputPath>bin\Release\</OutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.ServiceProcess" />
+    <!-- Named-pipe security (PipeSecurity / PipeAccessRule) -->
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="IndexService.cs" />
+    <Compile Include="Program.cs" />
+    <Compile Include="ServiceInstaller.cs" />
+    <Compile Include="Properties\AssemblyInfo.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!--
+      Private=False — do NOT copy DocumentLocator.dll or any of its transitive
+      Lucene dependencies to our output folder. Everything is already embedded
+      as resources inside the exe. The output folder will contain only
+      DocumentLocator.Service.exe (and its .pdb in Debug builds).
+    -->
+    <ProjectReference Include="..\DocumentLocator\DocumentLocator.csproj">
+      <Project>{a1b2c3d4-e5f6-47a8-b9c0-d1e2f3a4b5c6}</Project>
+      <Name>DocumentLocator</Name>
+      <Private>False</Private>
+      <ReferenceOutputAssembly>True</ReferenceOutputAssembly>
+    </ProjectReference>
+  </ItemGroup>
+  <!--
+    Embed all dependency DLLs as resources so the service ships as a single exe.
+    The AssemblyResolve handler in Program.cs loads them from memory at runtime.
+    Resource logical names must match the pattern:
+      {RootNamespace}.Lib.{AssemblyName}.dll
+    which resolves to:
+      DocumentLocator.Service.Lib.Lucene.Net.dll  etc.
+
+    HintPaths point at the core library's build output — these are the exact same
+    DLLs the service already depends on, just bundled inside the exe as well.
+  -->
+  <ItemGroup>
+    <EmbeddedResource Include="..\DocumentLocator\bin\$(Configuration)\DocumentLocator.dll">
+      <LogicalName>DocumentLocator.Service.Lib.DocumentLocator.dll</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\packages\Lucene.Net.4.8.0-beta00016\lib\net45\Lucene.Net.dll">
+      <LogicalName>DocumentLocator.Service.Lib.Lucene.Net.dll</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\packages\J2N.2.0.0\lib\net45\J2N.dll">
+      <LogicalName>DocumentLocator.Service.Lib.J2N.dll</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\packages\Prism.Core.7.2.0.1422\lib\net45\Prism.dll">
+      <LogicalName>DocumentLocator.Service.Lib.Prism.dll</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\packages\Microsoft.Extensions.Configuration.Abstractions.1.1.2\lib\netstandard1.0\Microsoft.Extensions.Configuration.Abstractions.dll">
+      <LogicalName>DocumentLocator.Service.Lib.Microsoft.Extensions.Configuration.Abstractions.dll</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\packages\Microsoft.Extensions.Primitives.1.1.1\lib\netstandard1.0\Microsoft.Extensions.Primitives.dll">
+      <LogicalName>DocumentLocator.Service.Lib.Microsoft.Extensions.Primitives.dll</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\packages\System.Runtime.CompilerServices.Unsafe.4.3.0\lib\netstandard1.0\System.Runtime.CompilerServices.Unsafe.dll">
+      <LogicalName>DocumentLocator.Service.Lib.System.Runtime.CompilerServices.Unsafe.dll</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\packages\System.ValueTuple.4.5.0\lib\net47\System.ValueTuple.dll">
+      <LogicalName>DocumentLocator.Service.Lib.System.ValueTuple.dll</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+
+  <!--
+    Send a graceful pipe-based shutdown to the running service before the
+    compiler overwrites the exe. The pipe-stop argument is handled without
+    elevation - any authenticated user can connect to the named pipe.
+    Uses the previously-built exe; silently succeeds if not running.
+  -->
+  <PropertyGroup>
+    <PreBuildEvent>if exist "$(MSBuildProjectDirectory)\bin\$(Configuration)\DocumentLocator.Service.exe" ( if "$(Configuration)"=="Release" ("$(MSBuildProjectDirectory)\bin\$(Configuration)\DocumentLocator.Service.exe" --pipe-stop) )</PreBuildEvent>
+  </PropertyGroup>
+
+</Project>
