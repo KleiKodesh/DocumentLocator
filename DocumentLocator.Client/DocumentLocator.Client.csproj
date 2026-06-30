@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props"
-          Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
-
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
   <PropertyGroup>
     <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
     <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
@@ -14,8 +12,9 @@
     <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
     <Deterministic>true</Deterministic>
+    <NuGetPackageImportStamp>
+    </NuGetPackageImportStamp>
   </PropertyGroup>
-
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
     <DebugSymbols>true</DebugSymbols>
     <DebugType>full</DebugType>
@@ -25,16 +24,40 @@
     <ErrorReport>prompt</ErrorReport>
     <WarningLevel>4</WarningLevel>
   </PropertyGroup>
-
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <PlatformTarget>AnyCPU</PlatformTarget>
     <DebugType>pdbonly</DebugType>
     <Optimize>true</Optimize>
     <OutputPath>bin\Release\</OutputPath>
+    <ServiceOutputPath>bin\Release\</ServiceOutputPath>
     <DefineConstants>TRACE</DefineConstants>
     <ErrorReport>prompt</ErrorReport>
     <WarningLevel>4</WarningLevel>
   </PropertyGroup>
-
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|x64' ">
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <OutputPath>bin\Release-x64\</OutputPath>
+    <ServiceOutputPath>bin\Release-x64\</ServiceOutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|x86' ">
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <OutputPath>bin\Release-x86\</OutputPath>
+    <ServiceOutputPath>bin\Release-x86\</ServiceOutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <!-- Debug builds always land in bin\Debug\ regardless of platform -->
+  <PropertyGroup Condition=" '$(Configuration)' == 'Debug' ">
+    <ServiceOutputPath>bin\Debug\</ServiceOutputPath>
+  </PropertyGroup>
   <!--
     No project references needed — ServiceBridge uses only BCL types.
     The service exe ships alongside this library's output, not as a reference.
@@ -42,13 +65,12 @@
   <ItemGroup>
     <Reference Include="System" />
     <Reference Include="System.Core" />
+    <Reference Include="System.Numerics" />
   </ItemGroup>
-
   <ItemGroup>
     <Compile Include="ServiceBridge.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
-
   <!--
     Build-order dependency only — ensures the service exe is up to date before
     we copy it. ReferenceOutputAssembly=false keeps the service's exe out of
@@ -61,7 +83,6 @@
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>
   </ItemGroup>
-
   <!--
     Send a graceful pipe-based shutdown to the running service before MSBuild
     overwrites the exe. The pipe-stop argument connects as an authenticated user
@@ -70,9 +91,8 @@
     Silently succeeds if the service is not running.
   -->
   <PropertyGroup>
-    <PreBuildEvent>if exist "$(MSBuildProjectDirectory)\..\DocumentLocator.Service\bin\$(Configuration)\DocumentLocator.Service.exe" ( if "$(Configuration)"=="Release" ("$(MSBuildProjectDirectory)\..\DocumentLocator.Service\bin\$(Configuration)\DocumentLocator.Service.exe" --pipe-stop) )</PreBuildEvent>
+    <PreBuildEvent>if exist "$(MSBuildProjectDirectory)\..\DocumentLocator.Service\$(ServiceOutputPath)DocumentLocator.Service.exe" ( if "$(Configuration)"=="Release" ("$(MSBuildProjectDirectory)\..\DocumentLocator.Service\$(ServiceOutputPath)DocumentLocator.Service.exe" --pipe-stop) )</PreBuildEvent>
   </PropertyGroup>
-
   <!--
     Declare the service exe as Content so MSBuild propagates it to the output
     folder of every project that references DocumentLocator.Client — the standard
@@ -81,11 +101,20 @@
     own output folder.
   -->
   <ItemGroup>
-    <Content Include="..\DocumentLocator.Service\bin\$(Configuration)\DocumentLocator.Service.exe">
+    <Content Include="..\DocumentLocator.Service\$(ServiceOutputPath)DocumentLocator.Service.exe">
       <Link>DocumentLocator.Service.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
-
+  <ItemGroup>
+    <None Include="app.config" />
+  </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Import Project="..\..\..\..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets" Condition="Exists('..\..\..\..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets')" />
+  <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
+    <PropertyGroup>
+      <ErrorText>This project references NuGet package(s) that are missing on this computer. Use NuGet Package Restore to download them.  For more information, see http://go.microsoft.com/fwlink/?LinkID=322105. The missing file is {0}.</ErrorText>
+    </PropertyGroup>
+    <Error Condition="!Exists('..\..\..\..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\..\..\..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets'))" />
+  </Target>
 </Project>

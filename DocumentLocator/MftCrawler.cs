@@ -51,6 +51,135 @@ namespace DocumentLocator
             public long  HighUsn;
         }
 
+        // ── Skipped directories ───────────────────────────────────────────────────
+
+        /// <summary>
+        /// Directory names that are skipped entirely during path enumeration.
+        /// Any path whose ancestor chain contains one of these names (case-insensitive)
+        /// is excluded from the index — neither the directory itself nor any file
+        /// inside it will appear in search results.
+        ///
+        /// These are well-known Windows system locations that never contain user
+        /// documents, so indexing them wastes memory and slows down builds without
+        /// providing any useful results.
+        /// </summary>
+        private static readonly HashSet<string> SkippedDirectoryNames = new HashSet<string>(
+            StringComparer.OrdinalIgnoreCase)
+        {
+            // Windows OS internals
+            "Windows",
+            "WinSxS",
+            "System32",
+            "SysWOW64",
+            "SystemApps",
+            "WinStore",
+
+            // Windows update and servicing
+            "SoftwareDistribution",
+            "WindowsUpdate",
+            "Panther",
+            "Servicing",
+
+            // Boot and recovery
+            "Boot",
+            "Recovery",
+            "System Volume Information",
+
+            // Package and app caches
+            "Packages",
+            "PackageRepository",
+            "PackageStaging",
+            "PackageCache",
+
+            // Windows Installer remnants
+            "Installer",
+            "MsiExec",
+
+            // Driver stores
+            "DriverStore",
+            "drivers",
+            "inf",
+
+            // Assembly caches
+            "assembly",
+            "GAC",
+            "GAC_32",
+            "GAC_64",
+            "GAC_MSIL",
+            "NativeImages",
+
+            // .NET and runtime
+            "dotnet",
+            "DotNet",
+            "Microsoft.NET",
+
+            // Application temp and cache folders
+            "Temp",
+            "tmp",
+            "cache",
+            "Cache",
+            "CrashDumps",
+            "CrashReports",
+            "WER",                        // Windows Error Reporting
+
+            // Browser caches (not user documents)
+            "GPUCache",
+            "Code Cache",
+            "blob_storage",
+            "WebStorage",
+            "ShaderCache",
+            "ScriptCache",
+            "CacheStorage",
+
+            // Source control internals
+            ".git",
+            ".svn",
+            ".hg",
+
+            // Node / package manager artefacts
+            "node_modules",
+            ".npm",
+            ".yarn",
+            ".pnpm-store",
+
+            // Recycling
+            "$Recycle.Bin",
+            "RECYCLER",
+            "$RECYCLE.BIN",
+        };
+
+        /// <summary>
+        /// Returns true if the resolved path should be excluded because one of its
+        /// directory segments is in <see cref="SkippedDirectoryNames"/>.
+        /// The path is expected to be in its original case (not yet lowercased).
+        /// </summary>
+        private static bool IsInSkippedDirectory(string fullPath)
+        {
+            // Walk every segment except the last one (which is the file name itself).
+            // A path like "C:\Windows\System32\foo.pdf" is excluded because "Windows"
+            // and "System32" are both in the skip set.
+            int start = 0;
+            // Skip the drive root ("C:\" = 3 chars) so we don't accidentally test "C:" as a segment.
+            if (fullPath.Length >= 3 && fullPath[1] == ':') start = 3;
+
+            int end = fullPath.LastIndexOf('\\');
+            if (end < start) return false;   // no directory component
+
+            int pos = start;
+            while (pos <= end)
+            {
+                int next = fullPath.IndexOf('\\', pos);
+                if (next < 0 || next > end) break;
+
+                string segment = fullPath.Substring(pos, next - pos);
+                if (SkippedDirectoryNames.Contains(segment))
+                    return true;
+
+                pos = next + 1;
+            }
+            return false;
+        }
+
         // ── Allowed extensions ────────────────────────────────────────────────────
 
         /// <summary>
@@ -73,7 +202,6 @@ namespace DocumentLocator
             ".rtf",
             ".txt",
             ".wps",
-            ".xml",
             ".xps",
 
             // Excel
@@ -171,7 +299,9 @@ namespace DocumentLocator
                 {
                     ct.ThrowIfCancellationRequested();
                     if (entry.IsDirectory) continue;
-                    yield return BuildPath(entry, entries, root).ToLowerInvariant();
+                    string fullPath = BuildPath(entry, entries, root);
+                    if (IsInSkippedDirectory(fullPath)) continue;
+                    yield return fullPath.ToLowerInvariant();
                 }
             }
             finally
@@ -309,12 +439,19 @@ namespace DocumentLocator
                 MftEntry parent;
                 if (!all.TryGetValue(cur.ParentFrn, out parent)) break;
 
+                // Skip the MFT root entry (named ".") — it's not a real path component.
+                // Stop walking when we reach it; the drive letter will be prepended below.
+                if (parent.Name == ".")
+                    break;
+
                 parts.Add(parent.Name);
                 cur = parent;
             }
 
             parts.Reverse();
-            parts[0] = root;  // replace volume root entry name with "C:" etc.
+            // Prepend the drive root ("C:") — do NOT overwrite parts[0] which is
+            // the top-most real directory (e.g. "Users").
+            parts.Insert(0, root);
 
             return string.Join("\\", parts);
         }
@@ -432,7 +569,8 @@ namespace DocumentLocator
 
         /// <summary>
         /// Resolves a full path for an FRN using a snapshot dictionary.
-        /// Returns null if the ancestor chain cannot be resolved (e.g. entry was deleted).
+        /// Returns null if the ancestor chain cannot be resolved (e.g. entry was deleted)
+        /// or if the path falls inside a skipped system directory.
         /// </summary>
         public static string ResolvePath(
             ulong frn, string name, ulong parentFrn,
@@ -445,16 +583,20 @@ namespace DocumentLocator
             {
                 MftSnapshotEntry entry;
                 if (!snapshot.TryGetValue(curParent, out entry)) return null;
-                if (entry.ParentFrn == entry.Frn) break;  // volume root
+                // Stop at the MFT volume root (self-referential FRN or the "." entry).
+                // Do not add it — the drive letter is prepended below.
+                if (entry.ParentFrn == entry.Frn || entry.Name == ".") break;
                 parts.Add(entry.Name);
                 curParent = entry.ParentFrn;
             }
 
             parts.Reverse();
-            // The last item added is the volume root entry — replace with drive letter
-            if (parts.Count > 0) parts[0] = root;
+            // Prepend the drive root ("C:") — do NOT overwrite parts[0] which is
+            // the top-most real directory (e.g. "Users").
+            parts.Insert(0, root);
 
-            return string.Join("\\", parts);
+            string fullPath = string.Join("\\", parts);
+            return IsInSkippedDirectory(fullPath) ? null : fullPath;
         }
 
         /// <summary>Minimal MFT entry used by SnapshotEntries / ResolvePath.</summary>

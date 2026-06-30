@@ -46,6 +46,7 @@
     <Compile Include="FullPipelineTests.cs" />
     <Compile Include="IdleGuardTests.cs" />
     <Compile Include="NTFSSearchEngineTests.cs" />
+    <Compile Include="PathResolutionTests.cs" />
     <Compile Include="PipeProtocolTests.cs" />
     <Compile Include="ServiceDiagnosticTests.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

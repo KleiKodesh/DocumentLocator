@@ -73,12 +73,16 @@ namespace DocumentLocator
 
         public static readonly string StatusRequest   = "{\"type\":\"status\"}";
         public static readonly string ShutdownRequest = "{\"type\":\"shutdown\"}";
+        public static readonly string ReindexRequest  = "{\"type\":\"reindex\"}";
 
         public static bool IsStatusRequest(string json)
             => json != null && json.IndexOf("\"type\":\"status\"", StringComparison.Ordinal) >= 0;
 
         public static bool IsShutdownRequest(string json)
             => json != null && json.IndexOf("\"type\":\"shutdown\"", StringComparison.Ordinal) >= 0;
+
+        public static bool IsReindexRequest(string json)
+            => json != null && json.IndexOf("\"type\":\"reindex\"", StringComparison.Ordinal) >= 0;
 
         public static string MakeStatusResponse(string state, string message, int count)
             => $"{{\"type\":\"status\",\"state\":\"{Escape(state)}\",\"message\":\"{Escape(message)}\",\"count\":{count}}}";

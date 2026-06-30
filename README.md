@@ -21,6 +21,7 @@ Inspired by [Everything by Voidtools](https://www.voidtools.com/) — same MFT-r
 | Project | Purpose |
 |---|---|
 | `DocumentLocator` | Core library. `PathIndex`, `MftCrawler`, `UsnJournal`, `ServiceSetup`, `IdleGuard`. Reference this from your app. |
+| `DocumentLocator.Client` | Named-pipe client library for unprivileged apps to communicate with the service |
 | `DocumentLocator.Service` | Windows Service. Self-contained single exe (all Lucene deps embedded). Ships alongside your app. |
 | `DocumentLocator.Demo` | WinForms reference app. Demonstrates full startup, install, search, and service lifecycle. Requires zero NuGet dependencies — uses only .NET 4.8 BCL. |
 | `DocumentLocator.Tests` | Unit and integration tests. Must run as Administrator for service tests; idle-guard tests run unprivileged. |
@@ -235,3 +236,19 @@ The index stores only document paths (no content). Lucene's `WildcardQuery` with
 ### Why embedded resources in the service exe?
 
 The service ships as a single file. All Lucene dependencies are embedded as resources and loaded via `AssemblyResolve` at runtime. Nothing to deploy alongside the service exe.
+
+## Deploying
+
+Your app needs these files in its output folder:
+
+```
+YourApp.exe
+DocumentLocator.dll
+DocumentLocator.Service.exe
+DocumentLocator.Client.dll
+```
+
+To uninstall the service manually:
+```
+uninstall-service.bat
+```

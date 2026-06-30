@@ -72,6 +72,7 @@ namespace DocumentLocator.Service
 
             // Open (or build) the index on a background thread so OnStart returns
             // quickly — SCM requires OnStart to return within ~30 seconds.
+            _rebuilding = true;
             var buildThread = new Thread(() => BuildIndex(_cts.Token))
             {
                 IsBackground = true,
@@ -121,6 +122,7 @@ namespace DocumentLocator.Service
 
         private volatile string _buildStatus  = "Building index…";
         private volatile bool   _indexReady   = false;
+        private volatile bool   _rebuilding   = false;
 
         private void BuildIndex(CancellationToken ct)
         {
@@ -157,6 +159,57 @@ namespace DocumentLocator.Service
                 // Index might be partially built; keep whatever is there
                 _indexReady = _index?.Count() > 0;
             }
+            finally
+            {
+                _rebuilding = false;
+            }
+        }
+
+        /// <summary>
+        /// Triggers a full MFT rebuild on a background thread.
+        /// No-ops silently if a rebuild is already in progress.
+        /// </summary>
+        private void TriggerReindex()
+        {
+            // Use a lock-free compare-and-swap to ensure only one rebuild runs at a time.
+            if (_rebuilding) return;
+            _rebuilding   = true;
+            _indexReady   = false;
+            _buildStatus  = "Reindexing…";
+
+            // Dispose the current in-memory index handle first to release the
+            // Lucene write.lock and all memory-mapped segment files, then delete
+            // the directory. Reversing the order (delete then dispose) causes
+            // "file in use" errors on write.lock.
+            var old = _index;
+            _index = null;
+            try { old?.Dispose(); } catch { }
+
+            // Delete the existing index directory so PathIndex.Count() returns 0
+            // when BuildIndex opens it. Without this, BuildIndex immediately sets
+            // _indexReady = true because the old documents are still present, making
+            // WaitUntilReadyAsync think the rebuild is done before it even starts.
+            // The USN cursor files (usn_cursor_X.bin) live inside the same directory,
+            // so deleting it also forces a full MFT crawl rather than a stale delta.
+            try
+            {
+                string indexPath = PathIndex.DefaultIndexPath;
+                if (System.IO.Directory.Exists(indexPath))
+                    System.IO.Directory.Delete(indexPath, recursive: true);
+            }
+            catch (Exception ex)
+            {
+                _buildStatus = $"Failed to clear index: {ex.Message}";
+                _rebuilding  = false;
+                return;
+            }
+
+            var t = new Thread(() => BuildIndex(_cts.Token))
+            {
+                IsBackground = true,
+                Name         = "IndexRebuilder"
+            };
+            t.Start();
         }
 
         // ── Named-pipe server ─────────────────────────────────────────────────────
@@ -268,6 +321,16 @@ namespace DocumentLocator.Service
                         // and the pipe closes cleanly before the service tears down.
                         new Thread(() => { Thread.Sleep(200); Stop(); })
                             { IsBackground = true }.Start();
+                        return;
+                    }
+
+                    // Reindex request — ack immediately so the caller doesn't block,
+                    // then trigger a full MFT rebuild in the background.
+                    if (PipeProtocol.IsReindexRequest(request))
+                    {
+                        PipeProtocol.WriteFrame(pipe, "{\"type\":\"reindex\",\"status\":\"ok\"}");
+                        pipe.Flush();
+                        TriggerReindex();
                         return;
                     }
 

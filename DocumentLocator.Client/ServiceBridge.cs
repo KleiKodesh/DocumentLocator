@@ -173,6 +173,25 @@ namespace DocumentLocator.Client
         }
 
         /// <summary>
+        /// Sends a reindex request to the service, telling it to wipe its index and
+        /// do a full MFT rebuild from scratch. Starts the service if not running.
+        /// Returns null if the pipe call succeeds (acknowledgement from service),
+        /// or throws on connection failure.
+        /// </summary>
+        public static async Task ReindexAsync(CancellationToken ct)
+        {
+            string response = await TryCallAsync(ReindexRequest, ct).ConfigureAwait(false);
+            if (response == null)
+            {
+                StartServiceViaSCM();
+                await WaitForPipeAsync(ct).ConfigureAwait(false);
+                await TryCallAsync(ReindexRequest, ct).ConfigureAwait(false);
+            }
+        }
+
+        private const string ReindexRequest = "{\"type\":\"reindex\"}";
+
+        /// <summary>
         /// Asks the service for its current index state without running a search.
         /// Starts the service if not running. Returns null if it can't connect.
         /// </summary>
