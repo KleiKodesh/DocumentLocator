@@ -26,6 +26,7 @@ namespace DocumentLocator
     {
         private const LuceneVersion VERSION  = LuceneVersion.LUCENE_48;
         private const string        FLD_PATH = "path";
+        private const string        FLD_DATE = "date";  // last-write time as Unix milliseconds (stored, not indexed)
 
         /// <summary>
         /// If the USN journal delta for a drive contains more than this fraction
@@ -82,7 +83,13 @@ namespace DocumentLocator
         {
             var drives = MftCrawler.GetNtfsDrives();
             if (drives.Count == 0)
-                throw new InvalidOperationException("No NTFS drives found.");
+            {
+                // No NTFS volume detected — index whatever fixed drives exist
+                // through the recursive directory walk instead of giving up.
+                drives = FallbackCrawler.GetFallbackDrives();
+                if (drives.Count == 0)
+                    throw new InvalidOperationException("No indexable drives found.");
+            }
 
             foreach (var drive in drives)
             {
@@ -95,8 +102,20 @@ namespace DocumentLocator
                 if (hasCursor)
                 {
                     progress?.Invoke($"Updating index for {letter}: via USN journal…");
-                    UsnJournal.Cursor advancedCursor;
-                    bool ok = UpdateFromJournal(letter, cursor, out advancedCursor, progress, ct);
+                    UsnJournal.Cursor advancedCursor = default;
+                    bool ok;
+                    try
+                    {
+                        ok = UpdateFromJournal(letter, cursor, out advancedCursor, progress, ct);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        // Journal read blocked (e.g. cursor saved by an elevated run,
+                        // now running without admin) — fall through to a full rebuild.
+                        ok = false;
+                        progress?.Invoke($"{letter}: journal read failed ({ex.Message}), rebuilding…");
+                    }
 
                     if (ok)
                     {
@@ -107,22 +126,28 @@ namespace DocumentLocator
 
                     progress?.Invoke($"{letter}: journal cursor stale, rebuilding…");
                 }
-                // Full rebuild for this drive
-                var paths = new List<string>();
-                foreach (var path in MftCrawler.EnumeratePaths(
+                // Full rebuild for this drive: MFT crawl with automatic fallback to
+                // a recursive directory walk when the MFT is blocked or yields nothing.
+                var paths = FallbackCrawler.EnumeratePathsWithFallback(
                     letter,
+                    msg => progress?.Invoke(msg),
                     count => progress?.Invoke($"Crawling {letter}:… {count:N0} entries"),
-                    ct))
-                {
-                    paths.Add(path);
-                }
+                    ct);
 
                 ct.ThrowIfCancellationRequested();
                 progress?.Invoke($"Writing {paths.Count:N0} paths for {letter}:…");
                 RebuildDrive(letter, paths);
 
-                var newCursor = UsnJournal.GetCurrentCursor(letter);
-                UsnJournal.SaveCursor(_indexPath, letter, newCursor);
+                try
+                {
+                    var newCursor = UsnJournal.GetCurrentCursor(letter);
+                    UsnJournal.SaveCursor(_indexPath, letter, newCursor);
+                }
+                catch
+                {
+                    // No USN access (non-admin / non-NTFS) — without a cursor the next
+                    // startup simply does another full build via the fallback path.
+                }
                 progress?.Invoke($"✓ {letter}: full rebuild done ({paths.Count:N0} paths)");
             }
 
@@ -278,9 +303,11 @@ namespace DocumentLocator
             _writer.DeleteDocuments(new WildcardQuery(new Term(FLD_PATH, pattern)));
         }
 
-        // Pre-built field type: indexed (DOCS_ONLY) + stored, no norms, no frequencies,
-        // no positions, no term vectors. The absolute minimum for WildcardQuery + retrieval.
+        // Pre-built field types:
+        //   PathFieldType — indexed (DOCS_ONLY) + stored, no norms, no frequencies, no positions.
+        //   DateFieldType — stored only (not indexed); holds the last-write Unix ms as a string.
         private static readonly FieldType PathFieldType = BuildPathFieldType();
+        private static readonly FieldType DateFieldType = BuildDateFieldType();
 
         private static FieldType BuildPathFieldType()
         {
@@ -295,32 +322,62 @@ namespace DocumentLocator
             return ft;
         }
 
+        private static FieldType BuildDateFieldType()
+        {
+            var ft = new FieldType();
+            ft.IsIndexed        = false;
+            ft.IsStored         = true;
+            ft.IsTokenized      = false;
+            ft.OmitNorms        = true;
+            ft.StoreTermVectors = false;
+            ft.Freeze();
+            return ft;
+        }
+
+        private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        private static string GetLastWriteUnixMs(string fullPath)
+        {
+            try
+            {
+                var info = new FileInfo(fullPath);
+                if (info.Exists)
+                {
+                    long ms = (long)(info.LastWriteTimeUtc - UnixEpoch).TotalMilliseconds;
+                    return ms.ToString();
+                }
+            }
+            catch { }
+            return "0";
+        }
+
         private static Document MakeDocument(string fullPath)
         {
             var doc = new Document();
             doc.Add(new Field(FLD_PATH, fullPath.ToLowerInvariant(), PathFieldType));
+            doc.Add(new Field(FLD_DATE, GetLastWriteUnixMs(fullPath), DateFieldType));
             return doc;
         }
 
         // ── Search ────────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Returns paths where ALL words in <paramref name="input"/> appear as
+        /// Returns path+date pairs where ALL words in <paramref name="input"/> appear as
         /// substrings — equivalent to:
         ///   paths.Where(p => p.Contains(word1) && p.Contains(word2) && ...)
         ///
         /// Each word is wrapped as *word* so mid-word matches are included.
         /// Optionally scope to a single drive letter (e.g. 'C').
         ///
-        /// <paramref name="limit"/> caps the number of paths returned.
+        /// <paramref name="limit"/> caps the number of entries returned.
         /// 0 (default) means unlimited — every matching document is returned.
         /// When a limit is active, <paramref name="total"/> receives the full
         /// match count so callers can report "showing X of Y results".
         /// </summary>
-        public List<string> Search(string input, char? drive, int limit, out int total)
+        public List<PathEntry> Search(string input, char? drive, int limit, out int total)
         {
             total = 0;
-            var results = new List<string>();
+            var results = new List<PathEntry>();
             if (string.IsNullOrWhiteSpace(input)) return results;
 
             string[] words = input.Trim().Split(
@@ -357,7 +414,12 @@ namespace DocumentLocator
                     ? Math.Min(limit, topDocs.ScoreDocs.Length)
                     : topDocs.ScoreDocs.Length;
                 for (int i = 0; i < take; i++)
-                    results.Add(searcher.Doc(topDocs.ScoreDocs[i].Doc).Get(FLD_PATH));
+                {
+                    var doc  = searcher.Doc(topDocs.ScoreDocs[i].Doc);
+                    string path = doc.Get(FLD_PATH);
+                    string date = doc.Get(FLD_DATE) ?? "0";
+                    results.Add(new PathEntry(path, date));
+                }
             }
             finally
             {
@@ -374,7 +436,11 @@ namespace DocumentLocator
         public List<string> Search(string input, char? drive = null)
         {
             int ignored;
-            return Search(input, drive, limit: int.MaxValue, out ignored);
+            var entries = Search(input, drive, limit: int.MaxValue, out ignored);
+            var paths = new List<string>(entries.Count);
+            foreach (var entry in entries)
+                paths.Add(entry.Path);
+            return paths;
         }
 
         /// <summary>Returns all ready NTFS drives on the system.</summary>
@@ -397,6 +463,19 @@ namespace DocumentLocator
             _writer?.Dispose();
             _directory?.Dispose();
         }
+    }
+
+    // ── PathEntry ─────────────────────────────────────────────────────────────
+    // Carries a full path and its last-write time (Unix ms as a string) out of
+    // the Lucene index. The string representation avoids a long→string conversion
+    // at every layer — callers embed it directly into JSON.
+
+    public sealed class PathEntry
+    {
+        public string Path { get; }
+        /// <summary>Last-write time as Unix milliseconds (string), e.g. "1720000000000". "0" if unknown.</summary>
+        public string DateMs { get; }
+        public PathEntry(string path, string dateMs) { Path = path; DateMs = dateMs; }
     }
 
     // ── PathAnalyzer ──────────────────────────────────────────────────────────

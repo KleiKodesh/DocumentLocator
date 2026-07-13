@@ -20,7 +20,7 @@ Inspired by [Everything by Voidtools](https://www.voidtools.com/) — same MFT-r
 
 | Project | Purpose |
 |---|---|
-| `DocumentLocator` | Core library. `PathIndex`, `MftCrawler`, `UsnJournal`, `ServiceSetup`, `IdleGuard`. Reference this from your app. |
+| `DocumentLocator` | Core library. `PathIndex`, `MftCrawler`, `UsnJournal`, `PipeProtocol`, `ExcludedFoldersPersistence`, `ServiceSetup`, `IdleGuard`. Reference this from your app. |
 | `DocumentLocator.Client` | Named-pipe client library for unprivileged apps to communicate with the service |
 | `DocumentLocator.Service` | Windows Service. Self-contained single exe (all Lucene deps embedded). Ships alongside your app. |
 | `DocumentLocator.Demo` | WinForms reference app. Demonstrates full startup, install, search, and service lifecycle. Requires zero NuGet dependencies — uses only .NET 4.8 BCL. |
@@ -154,11 +154,31 @@ else if (result.Status == "building")
 
 ---
 
+## Pipe protocol messages
+
+The named pipe uses length-prefixed UTF-8 JSON frames. All message types are defined in `PipeProtocol.cs`; client helpers live in `ServiceBridge.cs`.
+
+| Type | Direction | Description |
+|---|---|---|
+| `{"q":"…","drive":"C","limit":100}` | client → service | Search request |
+| `{"status":"ok","total":N,"paths":[…]}` | service → client | Search response |
+| `{"type":"status"}` | client → service | Poll index state |
+| `{"type":"reindex"}` | client → service | Wipe index and rebuild from scratch |
+| `{"type":"shutdown"}` | client → service | Ask service to stop |
+| `{"type":"getExcludedFolders"}` | client → service | Get the current excluded folders list |
+| `{"type":"getExcludedFolders","folders":[…]}` | service → client | Excluded folders response |
+| `{"type":"setExcludedFolders","folders":[…]}` | client → service | Save a new excluded folders list |
+| `{"type":"setExcludedFolders","status":"ok"}` | service → client | Save acknowledgement |
+
+---
+
 ## Index details
 
 **Location:** `AppDomain.CurrentDomain.BaseDirectory\filesystemindex`
 
 By default, the index lives in the same folder as the service exe (or the calling application if embedded). This is typically the program folder or application data directory. Custom locations can be specified by passing `indexPath` to `new PathIndex(indexPath)`.
+
+**Excluded folders:** User-defined folder exclusions are stored in `excluded_folders.json` inside the index folder. Exclusions are applied at **search time** — matching results are stripped from the Lucene response before being sent to the client. This means changes take effect immediately on the next search without requiring an index rebuild. The file is read fresh on every search request. Read and write it via `ExcludedFoldersPersistence.Load` / `ExcludedFoldersPersistence.Save`, or via the `getExcludedFolders` / `setExcludedFolders` pipe messages.
 
 **Indexed file types:** Office documents (Word, Excel, PowerPoint), PDF, and common text formats. Full list in `MftCrawler.AllowedExtensions`.
 

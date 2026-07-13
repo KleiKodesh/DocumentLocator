@@ -191,11 +191,18 @@ namespace DocumentLocator.Service
             // WaitUntilReadyAsync think the rebuild is done before it even starts.
             // The USN cursor files (usn_cursor_X.bin) live inside the same directory,
             // so deleting it also forces a full MFT crawl rather than a stale delta.
+            //
+            // Preserve the excluded-folders list across the rebuild — it lives in
+            // excluded_folders.json inside the index directory and must survive the
+            // recursive delete so the user's exclusion configuration is not lost.
             try
             {
                 string indexPath = PathIndex.DefaultIndexPath;
+                var savedExclusions = ExcludedFoldersPersistence.Load(indexPath);
                 if (System.IO.Directory.Exists(indexPath))
                     System.IO.Directory.Delete(indexPath, recursive: true);
+                if (savedExclusions.Count > 0)
+                    ExcludedFoldersPersistence.Save(indexPath, savedExclusions);
             }
             catch (Exception ex)
             {
@@ -334,6 +341,34 @@ namespace DocumentLocator.Service
                         return;
                     }
 
+                    // Get excluded folders — read from disk and return the list.
+                    if (PipeProtocol.IsGetExcludedFoldersRequest(request))
+                    {
+                        var folders = ExcludedFoldersPersistence.Load(PathIndex.DefaultIndexPath);
+                        PipeProtocol.WriteFrame(pipe,
+                            PipeProtocol.MakeGetExcludedFoldersResponse(folders));
+                        return;
+                    }
+
+                    // Set excluded folders — persist to disk.
+                    if (PipeProtocol.IsSetExcludedFoldersRequest(request))
+                    {
+                        var folders = PipeProtocol.ReadFoldersField(request);
+                        try
+                        {
+                            ExcludedFoldersPersistence.Save(PathIndex.DefaultIndexPath, folders);
+                            PipeProtocol.WriteFrame(pipe,
+                                "{\"type\":\"setExcludedFolders\",\"status\":\"ok\"}");
+                        }
+                        catch (Exception saveEx)
+                        {
+                            PipeProtocol.WriteFrame(pipe,
+                                "{\"type\":\"setExcludedFolders\",\"status\":\"error\",\"message\":\""
+                                + saveEx.Message.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}");
+                        }
+                        return;
+                    }
+
                     if (!_indexReady)
                     {
                         PipeProtocol.WriteFrame(pipe,
@@ -346,7 +381,7 @@ namespace DocumentLocator.Service
                     {
                         PipeProtocol.WriteFrame(pipe,
                             PipeProtocol.MakeSearchResponse(
-                                new System.Collections.Generic.List<string>(), total: 0));
+                                new System.Collections.Generic.List<PathEntry>(), total: 0));
                         return;
                     }
 
@@ -354,6 +389,30 @@ namespace DocumentLocator.Service
                     int effectiveLimit = (limit > 0) ? limit : int.MaxValue;
                     int total;
                     var results = _index.Search(q, drive, effectiveLimit, out total);
+
+                    // Apply user-defined folder exclusions at search time.
+                    // This is intentionally done after the Lucene query so that changes
+                    // to the exclusion list take effect immediately without a rebuild.
+                    var excluded = ExcludedFoldersPersistence.Load(PathIndex.DefaultIndexPath);
+                    if (excluded.Count > 0)
+                    {
+                        var filtered = new System.Collections.Generic.List<PathEntry>(results.Count);
+                        foreach (var entry in results)
+                        {
+                            bool skip = false;
+                            foreach (string prefix in excluded)
+                            {
+                                if (entry.Path.StartsWith(prefix.ToLowerInvariant(),
+                                        StringComparison.OrdinalIgnoreCase))
+                                { skip = true; break; }
+                            }
+                            if (!skip) filtered.Add(entry);
+                        }
+                        total = total - (results.Count - filtered.Count);
+                        if (total < 0) total = filtered.Count;
+                        results = filtered;
+                    }
+
                     PipeProtocol.WriteFrame(pipe,
                         PipeProtocol.MakeSearchResponse(results, total));
                 }

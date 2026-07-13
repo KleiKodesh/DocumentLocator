@@ -149,6 +149,14 @@ namespace DocumentLocator
         };
 
         /// <summary>
+        /// Returns true if a single directory name is in <see cref="SkippedDirectoryNames"/>.
+        /// Shared with <see cref="FallbackCrawler"/> so both crawl strategies exclude
+        /// the same folders.
+        /// </summary>
+        public static bool IsSkippedDirectoryName(string directoryName)
+            => SkippedDirectoryNames.Contains(directoryName);
+
+        /// <summary>
         /// Returns true if the resolved path should be excluded because one of its
         /// directory segments is in <see cref="SkippedDirectoryNames"/>.
         /// The path is expected to be in its original case (not yet lowercased).
@@ -193,7 +201,7 @@ namespace DocumentLocator
             // PDF
             ".pdf",
 
-            // Word
+            // Word & Text
             ".doc", ".docx", ".docm",
             ".dot", ".dotx", ".dotm",
             ".htm", ".html",
@@ -203,26 +211,6 @@ namespace DocumentLocator
             ".txt",
             ".wps",
             ".xps",
-
-            // Excel
-            ".csv",
-            ".dbf",
-            ".dif",
-            ".ods",
-            ".prn",
-            ".slk",
-            ".xla", ".xlam",
-            ".xls", ".xlsb", ".xlsm", ".xlsx",
-            ".xlt", ".xltm", ".xltx",
-            ".xlw",
-
-            // PowerPoint
-            ".odp",
-            ".pot",  ".potm", ".potx",
-            ".ppa",  ".ppam",
-            ".pps",  ".ppsm", ".ppsx",
-            ".ppt",  ".pptm", ".pptx",
-            ".thmx",
         };
 
         // ── Public API ────────────────────────────────────────────────────────────
@@ -254,9 +242,9 @@ namespace DocumentLocator
         /// <paramref name="progress"/> receives the running count of entries read.
         /// </summary>
         public static IEnumerable<string> EnumeratePaths(
-            char           driveLetter,
-            Action<int>    progress = null,
-            CancellationToken ct   = default)
+            char              driveLetter,
+            Action<int>       progress = null,
+            CancellationToken ct       = default)
         {
             char drive = char.ToUpper(driveLetter);
 

@@ -232,6 +232,8 @@
     </Reference>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="ExcludedFoldersPersistence.cs" />
+    <Compile Include="FallbackCrawler.cs" />
     <Compile Include="IdleGuard.cs" />
     <Compile Include="MftCrawler.cs" />
     <Compile Include="PathIndex.cs" />

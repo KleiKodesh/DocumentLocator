@@ -49,7 +49,35 @@ namespace DocumentLocator.Client
 
         private const uint SC_MANAGER_CONNECT         = 0x0001;
         private const uint SERVICE_START              = 0x0010;
+        private const int  ERROR_ACCESS_DENIED           = 5;
+        private const int  ERROR_FILE_NOT_FOUND          = 2;
+        private const int  ERROR_PATH_NOT_FOUND          = 3;
         private const int  ERROR_SERVICE_ALREADY_RUNNING = 1056;
+        private const int  ERROR_SERVICE_DISABLED        = 1058;
+        private const int  ERROR_SERVICE_DOES_NOT_EXIST  = 1060;
+
+        /// <summary>Why StartService failed — lets callers show a targeted message.</summary>
+        public enum ServiceStartFailure
+        {
+            /// <summary>Service is not registered with the SCM.</summary>
+            NotInstalled,
+            /// <summary>Service is registered but its startup type is Disabled.</summary>
+            Disabled,
+            /// <summary>SCM refused access — likely group policy or security software blocking it.</summary>
+            AccessDenied,
+            /// <summary>Service is registered but DocumentLocator.Service.exe is missing on disk.</summary>
+            ExeMissing,
+            /// <summary>Any other SCM failure.</summary>
+            Other,
+        }
+
+        /// <summary>Thrown by <see cref="StartService"/> with a classified failure reason.</summary>
+        public sealed class ServiceStartException : InvalidOperationException
+        {
+            public ServiceStartFailure Reason { get; }
+            public ServiceStartException(ServiceStartFailure reason, string message)
+                : base(message) { Reason = reason; }
+        }
 
         // ── Public result types ───────────────────────────────────────────────────
 
@@ -63,14 +91,37 @@ namespace DocumentLocator.Client
             /// was requested; may be larger when a limit was applied.
             /// </summary>
             public int          Total   { get; }
+            /// <summary>
+            /// Path + last-write date pairs from the new "entries" wire format.
+            /// Populated when the service returns entries with date data.
+            /// Falls back to deriving from Paths (with date = 0) when absent.
+            /// </summary>
+            public List<PathDateEntry> Entries { get; }
 
-            internal SearchResult(string status, string message, List<string> paths, int total)
+            internal SearchResult(string status, string message, List<string> paths, int total,
+                                  List<PathDateEntry> entries)
             {
                 Status  = status;
                 Message = message;
                 Paths   = paths ?? new List<string>();
                 Total   = total > 0 ? total : Paths.Count;
+                Entries = entries ?? BuildEntriesFromPaths(Paths);
             }
+
+            private static List<PathDateEntry> BuildEntriesFromPaths(List<string> paths)
+            {
+                var list = new List<PathDateEntry>(paths.Count);
+                foreach (var p in paths) list.Add(new PathDateEntry(p, 0));
+                return list;
+            }
+        }
+
+        /// <summary>A file path with its last-write time as Unix milliseconds.</summary>
+        public sealed class PathDateEntry
+        {
+            public string Path   { get; }
+            public long   DateMs { get; }
+            public PathDateEntry(string path, long dateMs) { Path = path; DateMs = dateMs; }
         }
 
         public sealed class StatusResult
@@ -191,6 +242,89 @@ namespace DocumentLocator.Client
 
         private const string ReindexRequest = "{\"type\":\"reindex\"}";
 
+        // ── Excluded folders ──────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Reads the current excluded folders list from the service (which loads it
+        /// from excluded_folders.json next to its index).
+        /// Starts the service if not running.
+        /// Returns an empty list on failure.
+        /// </summary>
+        public static async Task<List<string>> GetExcludedFoldersAsync(CancellationToken ct)
+        {
+            string response = await TryCallAsync(GetExcludedFoldersRequest, ct).ConfigureAwait(false);
+            if (response == null)
+            {
+                StartServiceViaSCM();
+                await WaitForPipeAsync(ct).ConfigureAwait(false);
+                response = await TryCallAsync(GetExcludedFoldersRequest, ct).ConfigureAwait(false);
+            }
+            if (response == null) return new List<string>();
+            return ReadFoldersField(response);
+        }
+
+        private const string GetExcludedFoldersRequest = "{\"type\":\"getExcludedFolders\"}";
+
+        /// <summary>
+        /// Saves a new excluded folders list to the service (persisted to
+        /// excluded_folders.json next to the index).
+        /// Starts the service if not running.
+        /// Throws on connection failure.
+        /// </summary>
+        public static async Task SetExcludedFoldersAsync(
+            List<string> folders, CancellationToken ct)
+        {
+            string request = BuildSetExcludedFoldersRequest(folders);
+            string response = await TryCallAsync(request, ct).ConfigureAwait(false);
+            if (response == null)
+            {
+                StartServiceViaSCM();
+                await WaitForPipeAsync(ct).ConfigureAwait(false);
+                await TryCallAsync(request, ct).ConfigureAwait(false);
+            }
+        }
+
+        private static string BuildSetExcludedFoldersRequest(List<string> folders)
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\"type\":\"setExcludedFolders\",\"folders\":[");
+            for (int i = 0; i < folders.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append('"').Append(Esc(folders[i])).Append('"');
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private static List<string> ReadFoldersField(string json)
+        {
+            var result = new List<string>();
+            int arrStart = json.IndexOf("\"folders\":[", StringComparison.Ordinal);
+            if (arrStart < 0) return result;
+            int i = arrStart + 11;
+            while (i < json.Length)
+            {
+                while (i < json.Length && (json[i] == ',' || json[i] == ' ' ||
+                       json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) i++;
+                if (i >= json.Length || json[i] == ']') break;
+                if (json[i] == '"')
+                {
+                    int s = i + 1, e = s;
+                    while (e < json.Length)
+                    {
+                        if (json[e] == '\\') { e += 2; continue; }
+                        if (json[e] == '"')  break;
+                        e++;
+                    }
+                    result.Add(Unesc(json.Substring(s, e - s)));
+                    i = e + 1;
+                }
+                else { i++; }
+            }
+            return result;
+        }
+
         /// <summary>
         /// Asks the service for its current index state without running a search.
         /// Starts the service if not running. Returns null if it can't connect.
@@ -300,22 +434,58 @@ namespace DocumentLocator.Client
         {
             IntPtr scm = OpenSCManager(null, null, SC_MANAGER_CONNECT);
             if (scm == IntPtr.Zero)
-                throw new InvalidOperationException(
-                    $"Cannot connect to the Service Control Manager (error {Marshal.GetLastWin32Error()}).");
+            {
+                int scmError = Marshal.GetLastWin32Error();
+                throw new ServiceStartException(
+                    scmError == ERROR_ACCESS_DENIED
+                        ? ServiceStartFailure.AccessDenied
+                        : ServiceStartFailure.Other,
+                    $"Cannot connect to the Service Control Manager (error {scmError}).");
+            }
             try
             {
                 IntPtr svc = OpenService(scm, SvcName, SERVICE_START);
                 if (svc == IntPtr.Zero)
-                    throw new InvalidOperationException(
+                {
+                    int openError = Marshal.GetLastWin32Error();
+                    if (openError == ERROR_ACCESS_DENIED)
+                        throw new ServiceStartException(ServiceStartFailure.AccessDenied,
+                            "Access to the DocumentLocator Service was denied (error 5).");
+                    throw new ServiceStartException(
+                        openError == ERROR_SERVICE_DOES_NOT_EXIST
+                            ? ServiceStartFailure.NotInstalled
+                            : ServiceStartFailure.Other,
                         "DocumentLocator Service is not installed.\n\n" +
                         "Place DocumentLocator.Service.exe in the same folder as this app " +
                         "and restart — it will prompt for elevation automatically.");
+                }
                 try
                 {
                     bool ok = StartService(svc, 0, IntPtr.Zero);
-                    if (!ok && Marshal.GetLastWin32Error() != ERROR_SERVICE_ALREADY_RUNNING)
-                        throw new InvalidOperationException(
-                            $"StartService failed (error {Marshal.GetLastWin32Error()}).");
+                    if (!ok)
+                    {
+                        int startError = Marshal.GetLastWin32Error();
+                        switch (startError)
+                        {
+                            case ERROR_SERVICE_ALREADY_RUNNING:
+                                break; // fine — nothing to do
+                            case ERROR_SERVICE_DISABLED:
+                                throw new ServiceStartException(ServiceStartFailure.Disabled,
+                                    "DocumentLocator Service is disabled (error 1058). " +
+                                    "Set its startup type to Manual or Automatic in services.msc.");
+                            case ERROR_ACCESS_DENIED:
+                                throw new ServiceStartException(ServiceStartFailure.AccessDenied,
+                                    "Starting the DocumentLocator Service was denied (error 5).");
+                            case ERROR_FILE_NOT_FOUND:
+                            case ERROR_PATH_NOT_FOUND:
+                                throw new ServiceStartException(ServiceStartFailure.ExeMissing,
+                                    "DocumentLocator.Service.exe is registered but missing on disk " +
+                                    $"(error {startError}). Reinstall the service.");
+                            default:
+                                throw new ServiceStartException(ServiceStartFailure.Other,
+                                    $"StartService failed (error {startError}).");
+                        }
+                    }
                 }
                 finally { CloseServiceHandle(svc); }
             }
@@ -432,26 +602,60 @@ namespace DocumentLocator.Client
             string message = StringField(json, "message");
             int    total   = IntField(json, "total");
             var    paths   = new List<string>();
+            List<PathDateEntry> entries = null;
 
-            int a = json.IndexOf("\"paths\":[", StringComparison.Ordinal);
-            if (a >= 0)
+            // Try new "entries" format first
+            int arrStart = json.IndexOf("\"entries\":[", StringComparison.Ordinal);
+            if (arrStart >= 0)
             {
-                int i = a + 9;
+                entries = new List<PathDateEntry>();
+                int i = arrStart + 11;
                 while (i < json.Length)
                 {
-                    while (i < json.Length && (json[i] == ',' || json[i] == ' ')) i++;
+                    while (i < json.Length && (json[i] == ',' || json[i] == ' ' ||
+                           json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) i++;
                     if (i >= json.Length || json[i] == ']') break;
-                    if (json[i] == '"')
+                    if (json[i] == '{')
                     {
-                        int s = i + 1, e = json.IndexOf('"', s);
-                        if (e < 0) break;
-                        paths.Add(Unesc(json.Substring(s, e - s)));
-                        i = e + 1;
+                        int objEnd = json.IndexOf('}', i);
+                        if (objEnd < 0) break;
+                        string obj  = json.Substring(i, objEnd - i + 1);
+                        string path = StringField(obj, "path");
+                        long   date = LongField(obj, "date");
+                        if (path != null)
+                        {
+                            entries.Add(new PathDateEntry(path, date));
+                            paths.Add(path);
+                        }
+                        i = objEnd + 1;
                     }
-                    else i++;
+                    else { i++; }
                 }
             }
-            return new SearchResult(status, message, paths, total);
+            else
+            {
+                // Legacy "paths" array
+                arrStart = json.IndexOf("\"paths\":[", StringComparison.Ordinal);
+                if (arrStart >= 0)
+                {
+                    int i = arrStart + 9;
+                    while (i < json.Length)
+                    {
+                        while (i < json.Length && (json[i] == ',' || json[i] == ' ')) i++;
+                        if (i >= json.Length || json[i] == ']') break;
+                        if (json[i] == '"')
+                        {
+                            int s = i + 1, e = json.IndexOf('"', s);
+                            if (e < 0) break;
+                            paths.Add(Unesc(json.Substring(s, e - s)));
+                            i = e + 1;
+                        }
+                        else i++;
+                    }
+                }
+            }
+
+            return new SearchResult(status, message, paths, total, entries);
         }
 
         private static string StringField(string json, string key)
@@ -477,6 +681,16 @@ namespace DocumentLocator.Client
             int s = i + k.Length, e = s;
             while (e < json.Length && (char.IsDigit(json[e]) || json[e] == '-')) e++;
             return int.TryParse(json.Substring(s, e - s), out int v) ? v : 0;
+        }
+
+        private static long LongField(string json, string key)
+        {
+            string k = $"\"{key}\":";
+            int i = json.IndexOf(k, StringComparison.Ordinal);
+            if (i < 0) return 0L;
+            int s = i + k.Length, e = s;
+            while (e < json.Length && (char.IsDigit(json[e]) || json[e] == '-')) e++;
+            return long.TryParse(json.Substring(s, e - s), out long v) ? v : 0L;
         }
 
         private static string Esc(string s) => s == null ? "" :
