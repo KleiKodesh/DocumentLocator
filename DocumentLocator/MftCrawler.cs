@@ -205,12 +205,9 @@ namespace DocumentLocator
             ".doc", ".docx", ".docm",
             ".dot", ".dotx", ".dotm",
             ".htm", ".html",
-            ".mht", ".mhtml",
             ".odt",
             ".rtf",
             ".txt",
-            ".wps",
-            ".xps",
         };
 
         // ── Public API ────────────────────────────────────────────────────────────
