@@ -303,8 +303,10 @@ namespace DocumentLocator
         /// </summary>
         private void RemoveByName(string drive, string name)
         {
-            // Search for *\name on this drive and delete matching docs
-            string pattern = drive.ToLowerInvariant() + "*\\" + name.ToLowerInvariant();
+            // Search for *\name on this drive and delete matching docs.
+            // Backslash is Lucene's wildcard ESCAPE character, so every literal
+            // separator has to be doubled (see the note in Search).
+            string pattern = drive.ToLowerInvariant() + "*\\\\" + EscapeWildcard(name.ToLowerInvariant());
             _writer.DeleteDocuments(new WildcardQuery(new Term(FLD_PATH, pattern)));
         }
 
@@ -314,9 +316,30 @@ namespace DocumentLocator
         /// </summary>
         private void RemoveByPathPrefix(string drive, string dirName)
         {
-            // Match anything containing \dirName\ on this drive
-            string pattern = drive.ToLowerInvariant() + "*\\" + dirName.ToLowerInvariant() + "\\*";
+            // Match anything containing \dirName\ on this drive.
+            // The separators must be doubled — a single trailing "\*" would escape the
+            // asterisk into a literal '*' and the delete would silently match nothing,
+            // leaving every file under a deleted directory in the index forever.
+            string pattern = drive.ToLowerInvariant() + "*\\\\" +
+                             EscapeWildcard(dirName.ToLowerInvariant()) + "\\\\*";
             _writer.DeleteDocuments(new WildcardQuery(new Term(FLD_PATH, pattern)));
+        }
+
+        /// <summary>
+        /// Escapes a literal string for use inside a Lucene <see cref="WildcardQuery"/>
+        /// pattern: backslash is the escape character and <c>*</c>/<c>?</c> are wildcards,
+        /// so all three must be prefixed with a backslash to match literally.
+        /// </summary>
+        private static string EscapeWildcard(string literal)
+        {
+            if (string.IsNullOrEmpty(literal)) return literal;
+            var sb = new System.Text.StringBuilder(literal.Length + 8);
+            foreach (char c in literal)
+            {
+                if (c == '\\' || c == '*' || c == '?') sb.Append('\\');
+                sb.Append(c);
+            }
+            return sb.ToString();
         }
 
         // Pre-built field types:
@@ -428,7 +451,11 @@ namespace DocumentLocator
 
             foreach (var word in words)
             {
-                string w = word.ToLowerInvariant();
+                // Backslash is the ESCAPE character in Lucene wildcard syntax, so a literal
+                // path separator has to be doubled. Without this, a query like
+                // "otzaria\plugins" escapes the 'p' and silently matches nothing — even
+                // though both "otzaria" and "plugins" match on their own.
+                string w = EscapeWildcard(word.ToLowerInvariant());
                 // Each word must appear somewhere in EITHER the path OR the addin_name.
                 // A sub-query ORing both fields ensures addin names are searched without
                 // requiring the word to also appear in the file path.
