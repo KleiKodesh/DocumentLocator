@@ -116,12 +116,15 @@ namespace DocumentLocator.Client
             }
         }
 
-        /// <summary>A file path with its last-write time as Unix milliseconds.</summary>
+        /// <summary>A file path with its last-write time as Unix milliseconds and optional addin name.</summary>
         public sealed class PathDateEntry
         {
-            public string Path   { get; }
-            public long   DateMs { get; }
-            public PathDateEntry(string path, long dateMs) { Path = path; DateMs = dateMs; }
+            public string Path      { get; }
+            public long   DateMs    { get; }
+            /// <summary>Non-empty only for Otzaria addin entry-point files. "תוסף אוצריא: {name}".</summary>
+            public string AddinName { get; }
+            public PathDateEntry(string path, long dateMs, string addinName = "")
+            { Path = path; DateMs = dateMs; AddinName = addinName ?? ""; }
         }
 
         public sealed class StatusResult
@@ -622,9 +625,10 @@ namespace DocumentLocator.Client
                         string obj  = json.Substring(i, objEnd - i + 1);
                         string path = StringField(obj, "path");
                         long   date = LongField(obj, "date");
+                        string addinName = StringField(obj, "addin_name") ?? "";
                         if (path != null)
                         {
-                            entries.Add(new PathDateEntry(path, date));
+                            entries.Add(new PathDateEntry(path, date, addinName));
                             paths.Add(path);
                         }
                         i = objEnd + 1;

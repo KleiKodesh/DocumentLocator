@@ -232,7 +232,8 @@ namespace DocumentLocator
 
         /// <summary>
         /// Primary overload — serialises path+date entries from PathIndex.Search().
-        /// Emits an "entries" array: [{"path":"c:\\...","date":1720000000000}, ...]
+        /// Emits an "entries" array: [{"path":"c:\\...","date":1720000000000,"addin_name":"..."}, ...]
+        /// addin_name is omitted from the object when empty.
         /// </summary>
         public static string MakeSearchResponse(System.Collections.Generic.List<PathEntry> entries,
                                                 int total = -1)
@@ -246,7 +247,10 @@ namespace DocumentLocator
             {
                 if (i > 0) sb.Append(',');
                 sb.Append("{\"path\":\"").Append(Escape(entries[i].Path))
-                  .Append("\",\"date\":").Append(entries[i].DateMs).Append('}');
+                  .Append("\",\"date\":").Append(entries[i].DateMs);
+                if (!string.IsNullOrEmpty(entries[i].AddinName))
+                    sb.Append(",\"addin_name\":\"").Append(Escape(entries[i].AddinName)).Append('"');
+                sb.Append('}');
             }
             sb.Append("]}");
             return sb.ToString();
@@ -341,7 +345,8 @@ namespace DocumentLocator
                         string path = ReadStringField(obj, "path");
                         // date is a bare integer field — use ReadLongField helper
                         string date = ReadRawNumberField(obj, "date");
-                        if (path != null) result.Add(new PathEntry(path, date ?? "0"));
+                        string addinName = ReadStringField(obj, "addin_name") ?? "";
+                        if (path != null) result.Add(new PathEntry(path, date ?? "0", addinName));
                         i = objEnd + 1;
                     }
                     else { i++; }

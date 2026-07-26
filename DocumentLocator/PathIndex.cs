@@ -24,9 +24,10 @@ namespace DocumentLocator
     /// </summary>
     public sealed class PathIndex : IDisposable
     {
-        private const LuceneVersion VERSION  = LuceneVersion.LUCENE_48;
-        private const string        FLD_PATH = "path";
-        private const string        FLD_DATE = "date";  // last-write time as Unix milliseconds (stored, not indexed)
+        private const LuceneVersion VERSION        = LuceneVersion.LUCENE_48;
+        private const string        FLD_PATH      = "path";
+        private const string        FLD_DATE      = "date";       // last-write time as Unix ms (stored, not indexed)
+        private const string        FLD_ADDIN_NAME = "addin_name"; // optional: "תוסף אוצריא: {name}" (indexed + stored)
 
         /// <summary>
         /// If the USN journal delta for a drive contains more than this fraction
@@ -51,6 +52,16 @@ namespace DocumentLocator
         private readonly FSDirectory     _directory;
         private readonly IndexWriter     _writer;
         private          SearcherManager _searcherManager;
+
+        // ── Live update threads ───────────────────────────────────────────────────
+        // One thread per NTFS drive, each blocking on FSCTL_READ_USN_JOURNAL with
+        // BytesToWaitFor=1. The kernel parks the thread in kernel-wait (zero CPU,
+        // negligible memory) until a new USN record arrives, then the thread wakes,
+        // applies the delta to the index, and blocks again. CancellationToken
+        // cancellation closes the volume handle, which unblocks the DeviceIoControl
+        // immediately and lets the thread exit cleanly.
+        private readonly List<Thread> _liveThreads = new List<Thread>();
+        private volatile bool _liveUpdatesStopped;
 
         // ── Construction ──────────────────────────────────────────────────────────
 
@@ -154,6 +165,11 @@ namespace DocumentLocator
             _writer.Commit();
             _searcherManager.MaybeRefreshBlocking();
             progress?.Invoke($"Index ready — {Count():N0} total paths");
+
+            // Post-build: enrich Otzaria addin entry points with their display names.
+            // This is a best-effort step — failures are logged but never abort the build.
+            try { EnrichOtzariaAddins(progress); }
+            catch (Exception ex) { progress?.Invoke($"Addin enrichment skipped: {ex.Message}"); }
         }
 
         private bool UpdateFromJournal(
@@ -304,10 +320,14 @@ namespace DocumentLocator
         }
 
         // Pre-built field types:
-        //   PathFieldType — indexed (DOCS_ONLY) + stored, no norms, no frequencies, no positions.
-        //   DateFieldType — stored only (not indexed); holds the last-write Unix ms as a string.
-        private static readonly FieldType PathFieldType = BuildPathFieldType();
-        private static readonly FieldType DateFieldType = BuildDateFieldType();
+        //   PathFieldType      — indexed (DOCS_ONLY) + stored, no norms, no frequencies, no positions.
+        //   DateFieldType      — stored only (not indexed); holds the last-write Unix ms as a string.
+        //   AddinNameFieldType — indexed (DOCS_ONLY) + stored; same shape as PathFieldType.
+        //                        Only added to Otzaria addin documents — Lucene fields are optional
+        //                        per-document so non-addin docs simply have no addin_name field.
+        private static readonly FieldType PathFieldType      = BuildPathFieldType();
+        private static readonly FieldType DateFieldType      = BuildDateFieldType();
+        private static readonly FieldType AddinNameFieldType = BuildAddinNameFieldType();
 
         private static FieldType BuildPathFieldType()
         {
@@ -334,6 +354,22 @@ namespace DocumentLocator
             return ft;
         }
 
+        private static FieldType BuildAddinNameFieldType()
+        {
+            // Same as PathFieldType — indexed (DOCS_ONLY) + stored, no norms.
+            // The search loop wraps each query word with *word* WildcardQuery against
+            // BOTH path and addin_name, so addin names are searched automatically.
+            var ft = new FieldType();
+            ft.IsIndexed        = true;
+            ft.IsStored         = true;
+            ft.IsTokenized      = false;
+            ft.IndexOptions     = IndexOptions.DOCS_ONLY;
+            ft.OmitNorms        = true;
+            ft.StoreTermVectors = false;
+            ft.Freeze();
+            return ft;
+        }
+
         private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
         private static string GetLastWriteUnixMs(string fullPath)
@@ -351,11 +387,16 @@ namespace DocumentLocator
             return "0";
         }
 
-        private static Document MakeDocument(string fullPath)
+        private static Document MakeDocument(string fullPath, string addinName = null)
         {
             var doc = new Document();
             doc.Add(new Field(FLD_PATH, fullPath.ToLowerInvariant(), PathFieldType));
             doc.Add(new Field(FLD_DATE, GetLastWriteUnixMs(fullPath), DateFieldType));
+            // addin_name is only added for Otzaria addin entry-point files.
+            // Non-addin documents simply have no addin_name field — Lucene fields are
+            // per-document optional so this costs nothing for the vast majority of docs.
+            if (!string.IsNullOrEmpty(addinName))
+                doc.Add(new Field(FLD_ADDIN_NAME, addinName.ToLowerInvariant(), AddinNameFieldType));
             return doc;
         }
 
@@ -387,10 +428,15 @@ namespace DocumentLocator
 
             foreach (var word in words)
             {
-                // *word* — matches anywhere in the path, including mid-word
-                boolQuery.Add(
-                    new WildcardQuery(new Term(FLD_PATH, "*" + word.ToLowerInvariant() + "*")),
-                    Occur.MUST);
+                string w = word.ToLowerInvariant();
+                // Each word must appear somewhere in EITHER the path OR the addin_name.
+                // A sub-query ORing both fields ensures addin names are searched without
+                // requiring the word to also appear in the file path.
+                var wordPattern = "*" + w + "*";
+                var perWord = new BooleanQuery();
+                perWord.Add(new WildcardQuery(new Term(FLD_PATH, wordPattern)),      Occur.SHOULD);
+                perWord.Add(new WildcardQuery(new Term(FLD_ADDIN_NAME, wordPattern)), Occur.SHOULD);
+                boolQuery.Add(perWord, Occur.MUST);
             }
 
             // Scope to drive: require path to start with "c:\" etc.
@@ -405,8 +451,6 @@ namespace DocumentLocator
             var searcher = _searcherManager.Acquire();
             try
             {
-                // Always collect all hits so we can report the true total,
-                // even when the caller only wants the first N results.
                 var topDocs = searcher.Search(boolQuery, int.MaxValue);
                 total = topDocs.TotalHits;
 
@@ -415,10 +459,11 @@ namespace DocumentLocator
                     : topDocs.ScoreDocs.Length;
                 for (int i = 0; i < take; i++)
                 {
-                    var doc  = searcher.Doc(topDocs.ScoreDocs[i].Doc);
-                    string path = doc.Get(FLD_PATH);
-                    string date = doc.Get(FLD_DATE) ?? "0";
-                    results.Add(new PathEntry(path, date));
+                    var doc       = searcher.Doc(topDocs.ScoreDocs[i].Doc);
+                    string path      = doc.Get(FLD_PATH);
+                    string date      = doc.Get(FLD_DATE) ?? "0";
+                    string addinName = doc.Get(FLD_ADDIN_NAME) ?? "";
+                    results.Add(new PathEntry(path, date, addinName));
                 }
             }
             finally
@@ -455,10 +500,337 @@ namespace DocumentLocator
             finally { _searcherManager.Release(searcher); }
         }
 
+        // ── Otzaria addin enrichment ──────────────────────────────────────────────
+
+        /// <summary>
+        /// After the normal index build, finds all Otzaria plugin entry-point files and
+        /// stamps them with an <c>addin_name</c> field so users can search by display name.
+        ///
+        /// Strategy:
+        ///   1. Search the just-built index for "otzaria\plugins" — returns all already-indexed
+        ///      files (html, txt, …) that live inside the plugins folder tree.
+        ///   2. For each unique plugin folder (the direct child of "plugins"), look for
+        ///      manifest.json on disk.
+        ///   3. Parse the manifest's "name" and "main" fields (simple hand-rolled parse —
+        ///      no System.Text.Json to keep the DocumentLocator library dependency-free).
+        ///   4. Resolve the entry-point path: manifest["main"] relative to the plugin folder,
+        ///      defaulting to "index.html" when absent.
+        ///   5. Re-index that document (UpdateDocument) with addin_name =
+        ///      "תוסף אוצריא: {name}" so the prefix is baked into the indexed value and
+        ///      users can find addins by searching any word in that string.
+        ///   6. Commit once after all updates so the enriched documents are visible.
+        /// </summary>
+        private void EnrichOtzariaAddins(Action<string> progress)
+        {
+            // The index stores paths lower-cased; search for the plugins folder segment.
+            int ignored;
+            var hits = Search("otzaria\\plugins", null, int.MaxValue, out ignored);
+            if (hits.Count == 0) return;
+
+            // Collect the unique direct-child plugin folders (one level below "plugins\").
+            var pluginFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var hit in hits)
+            {
+                // hit.Path is the full lowercased path, e.g. "c:\otzaria\plugins\myplugin\index.html"
+                // We want "c:\otzaria\plugins\myplugin"
+                string fullPath = hit.Path;
+                int pluginsIdx = fullPath.IndexOf("\\plugins\\", StringComparison.OrdinalIgnoreCase);
+                if (pluginsIdx < 0) continue;
+                // Find the end of the first path segment after "plugins\"
+                int segStart = pluginsIdx + "\\plugins\\".Length;
+                int segEnd   = fullPath.IndexOf('\\', segStart);
+                string pluginFolder = segEnd >= 0
+                    ? fullPath.Substring(0, segEnd)
+                    : fullPath; // manifest.json is directly in plugins\ — unusual but safe
+                pluginFolders.Add(pluginFolder);
+            }
+
+            int enriched = 0;
+            foreach (var pluginFolder in pluginFolders)
+            {
+                string manifestPath = System.IO.Path.Combine(pluginFolder, "manifest.json");
+                if (!System.IO.File.Exists(manifestPath)) continue;
+
+                string json;
+                try { json = System.IO.File.ReadAllText(manifestPath, System.Text.Encoding.UTF8); }
+                catch { continue; }
+
+                string name = ReadJsonStringField(json, "name");
+                string main = ReadJsonStringField(json, "main");
+
+                if (string.IsNullOrWhiteSpace(name)) continue;
+
+                // Resolve the entry-point file. "main" may be a relative path like
+                // "dist/app.html" or just "index.html". Normalise separators.
+                string entryPointRelative = string.IsNullOrWhiteSpace(main)
+                    ? "index.html"
+                    : main.Replace('/', '\\').TrimStart('\\');
+
+                string entryPointPath = System.IO.Path.Combine(pluginFolder, entryPointRelative)
+                                                       .ToLowerInvariant();
+
+                // The addin_name value is baked with the prefix so every word is searchable.
+                string addinName = "תוסף אוצריא: " + name;
+
+                // UpdateDocument replaces the existing document for this path (keyed on the
+                // path field term) — adding the addin_name field to it. If the entry point
+                // was not previously indexed (rare: extension not in AllowedExtensions) we
+                // skip rather than adding an unreachable document.
+                if (!System.IO.File.Exists(entryPointPath) &&
+                    !System.IO.File.Exists(entryPointPath.Replace('/', '\\')))
+                    continue;
+
+                _writer.UpdateDocument(
+                    new Term(FLD_PATH, entryPointPath),
+                    MakeDocument(entryPointPath, addinName));
+
+                enriched++;
+            }
+
+            if (enriched > 0)
+            {
+                _writer.Commit();
+                _searcherManager.MaybeRefreshBlocking();
+                progress?.Invoke($"Otzaria addins enriched: {enriched}");
+            }
+        }
+
+        /// <summary>
+        /// Minimal hand-rolled JSON string-field reader — avoids adding a JSON library
+        /// dependency to the DocumentLocator library. Reads the first occurrence of
+        /// <c>"fieldName": "value"</c> (with or without spaces around the colon).
+        /// Returns null when the field is absent.
+        /// </summary>
+        private static string ReadJsonStringField(string json, string fieldName)
+        {
+            string key = "\"" + fieldName + "\"";
+            int keyIdx = json.IndexOf(key, StringComparison.Ordinal);
+            if (keyIdx < 0) return null;
+
+            int colonIdx = json.IndexOf(':', keyIdx + key.Length);
+            if (colonIdx < 0) return null;
+
+            int quoteStart = json.IndexOf('"', colonIdx + 1);
+            if (quoteStart < 0) return null;
+
+            var sb = new System.Text.StringBuilder();
+            int i = quoteStart + 1;
+            while (i < json.Length)
+            {
+                char c = json[i];
+                if (c == '\\' && i + 1 < json.Length)
+                {
+                    char next = json[i + 1];
+                    switch (next)
+                    {
+                        case '"':  sb.Append('"');  i += 2; continue;
+                        case '\\': sb.Append('\\'); i += 2; continue;
+                        case '/':  sb.Append('/');  i += 2; continue;
+                        case 'n':  sb.Append('\n'); i += 2; continue;
+                        case 'r':  sb.Append('\r'); i += 2; continue;
+                        case 't':  sb.Append('\t'); i += 2; continue;
+                        default:   sb.Append(next); i += 2; continue;
+                    }
+                }
+                if (c == '"') break;
+                sb.Append(c);
+                i++;
+            }
+            return sb.ToString();
+        }
+
+        // ── Live USN journal updates ──────────────────────────────────────────────
+
+        /// <summary>
+        /// Starts one background thread per NTFS drive that blocks on
+        /// <c>FSCTL_READ_USN_JOURNAL</c> with <c>BytesToWaitFor=1</c>. The kernel
+        /// parks each thread in kernel-wait — zero CPU, negligible RAM — until a new
+        /// change record arrives, then the thread applies the delta and blocks again.
+        ///
+        /// Call once after <see cref="Build"/> completes. Idempotent: a second call
+        /// while threads are already running does nothing.
+        ///
+        /// <paramref name="onError"/> is called on the thread when a non-recoverable
+        /// error occurs (journal recreated → cursor stale → need rebuild). The caller
+        /// should trigger a full <see cref="Build"/> in response.
+        /// </summary>
+        public void StartLiveUpdates(CancellationToken ct, Action<string, Exception> onError = null)
+        {
+            if (_liveUpdatesStopped) return;
+            lock (_liveThreads)
+            {
+                if (_liveThreads.Count > 0) return; // already running
+
+                var drives = MftCrawler.GetNtfsDrives();
+                foreach (var drive in drives)
+                {
+                    char letter = drive.Name[0];
+                    // Only start a thread for drives whose cursor we saved during Build.
+                    UsnJournal.Cursor cursor;
+                    if (!UsnJournal.TryLoadCursor(_indexPath, letter, out cursor)) continue;
+
+                    var thread = new Thread(() => LiveUpdateLoop(letter, cursor, ct, onError))
+                    {
+                        IsBackground = true,
+                        Name = $"pathindex-live-{char.ToUpper(letter)}",
+                    };
+                    _liveThreads.Add(thread);
+                    thread.Start();
+                }
+            }
+        }
+
+        /// <summary>
+        /// The per-drive live-update loop. Blocks on FSCTL_READ_USN_JOURNAL (kernel
+        /// wait, zero CPU) until records arrive, then applies the delta. Exits cleanly
+        /// when the CancellationToken is cancelled (which causes the volume handle to
+        /// be closed, unblocking the kernel wait immediately).
+        ///
+        /// Exits silently (no error callback) when the volume cannot be opened —
+        /// which happens when the process is not elevated. In that case the index is
+        /// still built via FallbackCrawler at startup; it just won't receive live
+        /// updates while running (acceptable for a non-admin process).
+        /// </summary>
+        private void LiveUpdateLoop(
+            char driveLetter, UsnJournal.Cursor cursor,
+            CancellationToken ct, Action<string, Exception> onError)
+        {
+            // Probe admin access first. OpenVolume throws when not elevated;
+            // exit the loop silently rather than hammering onError repeatedly.
+            if (!UsnJournal.CanOpenVolume(driveLetter)) return;
+
+            while (!ct.IsCancellationRequested && !_liveUpdatesStopped)
+            {
+                try
+                {
+                    // Block until at least one new record is available on this drive.
+                    // UsnJournal.WaitForChanges parks the thread in the kernel; when
+                    // the token fires it closes the volume handle to unblock the call.
+                    var waitResult = UsnJournal.WaitForChanges(driveLetter, cursor, ct);
+                    if (ct.IsCancellationRequested || _liveUpdatesStopped) return;
+
+                    if (!waitResult.Ok)
+                    {
+                        // Journal was recreated or cursor is too old — need full rebuild.
+                        onError?.Invoke(
+                            $"Live update on {char.ToUpper(driveLetter)}: USN journal cursor stale — full rebuild needed",
+                            null);
+                        return;
+                    }
+
+                    // Now drain all available records (non-blocking, same as startup).
+                    UsnJournal.ReadChangesResult readResult;
+                    var changes = UsnJournal.ReadChanges(driveLetter, cursor, out readResult);
+
+                    if (!readResult.Ok)
+                    {
+                        onError?.Invoke(
+                            $"Live update on {char.ToUpper(driveLetter)}: ReadChanges failed — full rebuild needed",
+                            null);
+                        return;
+                    }
+
+                    if (changes != null)
+                    {
+                        var changeList = new List<UsnJournal.ChangeRecord>(changes);
+                        if (changeList.Count > 0)
+                        {
+                            bool ok = ApplyDelta(driveLetter, changeList, readResult.AdvancedCursor);
+                            if (!ok)
+                            {
+                                // Delta too large — full rebuild needed.
+                                onError?.Invoke(
+                                    $"Live update on {char.ToUpper(driveLetter)}: delta too large — full rebuild needed",
+                                    null);
+                                return;
+                            }
+                        }
+                    }
+
+                    cursor = readResult.AdvancedCursor;
+                    UsnJournal.SaveCursor(_indexPath, driveLetter, cursor);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if (ct.IsCancellationRequested || _liveUpdatesStopped) return;
+                    onError?.Invoke(
+                        $"Live update on {char.ToUpper(driveLetter)}: unexpected error", ex);
+                    // Back off briefly before retrying so we don't spin on a persistent error.
+                    Thread.Sleep(5_000);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Apply a delta from the USN journal to the index. Returns false when the
+        /// delta exceeds <see cref="RebuildThresholdFraction"/> of the index size
+        /// (caller should trigger a full rebuild instead).
+        /// </summary>
+        private bool ApplyDelta(
+            char driveLetter, List<UsnJournal.ChangeRecord> changes,
+            UsnJournal.Cursor advancedCursor)
+        {
+            int totalDelta   = changes.Count;
+            int currentCount = Count();
+            if (currentCount > 0 && totalDelta > currentCount * RebuildThresholdFraction)
+                return false; // too large — signal caller to full-rebuild
+
+            var deleted  = new List<UsnJournal.ChangeRecord>();
+            var upserted = new List<UsnJournal.ChangeRecord>();
+            foreach (var rec in changes)
+            {
+                switch (rec.Reason)
+                {
+                    case UsnJournal.ChangeReason.Deleted:
+                    case UsnJournal.ChangeReason.RenamedOldName:
+                        deleted.Add(rec);  break;
+                    case UsnJournal.ChangeReason.Created:
+                    case UsnJournal.ChangeReason.RenamedNewName:
+                        upserted.Add(rec); break;
+                }
+            }
+
+            foreach (var rec in deleted)
+            {
+                if (rec.IsDirectory)
+                    RemoveByPathPrefix(char.ToLower(driveLetter) + ":", rec.Name);
+                else
+                    RemoveByName(char.ToLower(driveLetter) + ":", rec.Name);
+            }
+
+            if (upserted.Count > 0)
+            {
+                var frnSet = new HashSet<ulong>();
+                foreach (var rec in upserted) { frnSet.Add(rec.Frn); frnSet.Add(rec.ParentFrn); }
+
+                var snapshot = MftCrawler.SnapshotEntries(driveLetter, frnSet);
+                string root  = char.ToUpper(driveLetter) + ":";
+                foreach (var rec in upserted)
+                {
+                    if (rec.IsDirectory) continue;
+                    string fullPath = MftCrawler.ResolvePath(
+                        rec.Frn, rec.Name, rec.ParentFrn, snapshot, root);
+                    if (fullPath != null)
+                        _writer.UpdateDocument(
+                            new Term(FLD_PATH, fullPath.ToLowerInvariant()),
+                            MakeDocument(fullPath));
+                }
+            }
+
+            _writer.Commit();
+            _searcherManager.MaybeRefreshBlocking();
+            return true;
+        }
+
         // ── Dispose ───────────────────────────────────────────────────────────────
 
         public void Dispose()
         {
+            _liveUpdatesStopped = true;
             _searcherManager?.Dispose();
             _writer?.Dispose();
             _directory?.Dispose();
@@ -475,7 +847,14 @@ namespace DocumentLocator
         public string Path { get; }
         /// <summary>Last-write time as Unix milliseconds (string), e.g. "1720000000000". "0" if unknown.</summary>
         public string DateMs { get; }
-        public PathEntry(string path, string dateMs) { Path = path; DateMs = dateMs; }
+        /// <summary>
+        /// Non-empty only for Otzaria addin entry-point files. Value is the lowercased
+        /// form of "תוסף אוצריא: {name from manifest.json}" as stored in the index.
+        /// Empty string for all other documents.
+        /// </summary>
+        public string AddinName { get; }
+        public PathEntry(string path, string dateMs, string addinName = "")
+        { Path = path; DateMs = dateMs; AddinName = addinName ?? ""; }
     }
 
     // ── PathAnalyzer ──────────────────────────────────────────────────────────

@@ -108,6 +108,28 @@ namespace DocumentLocator
         // ── Public API ────────────────────────────────────────────────────────────
 
         /// <summary>
+        /// Returns true when the process has sufficient privileges to open the
+        /// specified NTFS volume for USN journal access (requires Administrator).
+        /// Use this as a cheap pre-flight check before starting a live-update loop —
+        /// a non-elevated process should exit the loop silently rather than
+        /// triggering error callbacks on every attempt.
+        /// </summary>
+        public static bool CanOpenVolume(char driveLetter)
+        {
+            char drive = char.ToUpper(driveLetter);
+            IntPtr h = CreateFileW(
+                $@"\\.\{drive}:",
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                IntPtr.Zero);
+            if (h == INVALID_HANDLE) return false;
+            CloseHandle(h);
+            return true;
+        }
+
+        /// <summary>
         /// Queries the current journal state and returns a cursor pointing to the
         /// end of the journal (i.e. "no changes yet"). Call this after a full MFT
         /// build to establish the baseline for future incremental updates.
@@ -270,6 +292,103 @@ namespace DocumentLocator
             public bool   Ok;
             /// <summary>Cursor advanced to the end of the records that were read.</summary>
             public Cursor AdvancedCursor;
+        }
+
+        /// <summary>Result of a <see cref="WaitForChanges"/> call.</summary>
+        public struct WaitResult
+        {
+            /// <summary>True when new records arrived and the cursor is still valid.
+            /// False when the journal was recreated, the cursor is too old, or the
+            /// wait was cancelled — caller should rebuild or exit.</summary>
+            public bool Ok;
+        }
+
+        /// <summary>
+        /// Blocks the calling thread in a kernel wait (zero CPU, ~4 KB buffer) until
+        /// at least one new USN record is available on the specified drive.
+        ///
+        /// Uses <c>FSCTL_READ_USN_JOURNAL</c> with <c>BytesToWaitFor=1</c> — the
+        /// kernel parks the thread until data arrives; no polling, no Sleep loop.
+        ///
+        /// Cancellation is handled by a registered callback that closes the volume
+        /// handle, which causes the blocked <c>DeviceIoControl</c> to return
+        /// immediately with <c>ERROR_OPERATION_ABORTED</c> (error 995).
+        ///
+        /// Returns <c>Ok=false</c> on cancellation, journal recreation, or a stale
+        /// cursor — the caller must exit the loop or trigger a full rebuild.
+        /// </summary>
+        public static WaitResult WaitForChanges(char driveLetter, Cursor cursor, CancellationToken ct)
+        {
+            char drive = char.ToUpper(driveLetter);
+
+            IntPtr hVol;
+            try { hVol = OpenVolume(drive); }
+            catch { return new WaitResult { Ok = false }; }
+
+            // Cancellation: close the handle so DeviceIoControl returns immediately.
+            CancellationTokenRegistration reg = ct.Register(() =>
+            {
+                try { CloseHandle(hVol); } catch { }
+            });
+
+            try
+            {
+                USN_JOURNAL_DATA jd;
+                try { jd = QueryJournal(hVol, drive); }
+                catch { return new WaitResult { Ok = false }; }
+
+                if (jd.UsnJournalID != cursor.JournalId)
+                    return new WaitResult { Ok = false }; // journal recreated
+
+                const int BUF = 4096; // minimal — we only need the new USN, not the records
+                IntPtr outBuf = Marshal.AllocHGlobal(BUF);
+                IntPtr inBuf  = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(READ_USN_JOURNAL_DATA)));
+                try
+                {
+                    var req = new READ_USN_JOURNAL_DATA
+                    {
+                        StartUsn          = cursor.NextUsn,
+                        ReasonMask        = USN_REASON_FILE_CREATE     |
+                                            USN_REASON_FILE_DELETE     |
+                                            USN_REASON_RENAME_OLD_NAME |
+                                            USN_REASON_RENAME_NEW_NAME,
+                        ReturnOnlyOnClose = 0,
+                        Timeout           = 0,
+                        BytesToWaitFor    = 1, // ← kernel blocks until ≥1 byte of new data
+                        UsnJournalID      = cursor.JournalId,
+                    };
+                    Marshal.StructureToPtr(req, inBuf, false);
+
+                    uint bytesOut;
+                    bool ok = DeviceIoControl(
+                        hVol, FSCTL_READ_USN_JOURNAL,
+                        inBuf,  (uint)Marshal.SizeOf(typeof(READ_USN_JOURNAL_DATA)),
+                        outBuf, BUF, out bytesOut, IntPtr.Zero);
+
+                    if (!ok)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        if (ct.IsCancellationRequested)         return new WaitResult { Ok = false };
+                        if (err == ERROR_JOURNAL_ENTRY_DELETED) return new WaitResult { Ok = false };
+                        if (err == ERROR_HANDLE_EOF)            return new WaitResult { Ok = true };  // no new data yet — harmless
+                        return new WaitResult { Ok = false };
+                    }
+
+                    return new WaitResult { Ok = true };
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(inBuf);
+                    Marshal.FreeHGlobal(outBuf);
+                }
+            }
+            finally
+            {
+                reg.Dispose();
+                // Only close the handle if cancellation didn't already do it.
+                if (!ct.IsCancellationRequested)
+                    try { CloseHandle(hVol); } catch { }
+            }
         }
 
         // ── Cursor persistence ────────────────────────────────────────────────────
