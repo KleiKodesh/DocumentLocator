@@ -536,12 +536,14 @@ namespace DocumentLocator
         /// Strategy:
         ///   1. Search the just-built index for "otzaria\plugins" — returns all already-indexed
         ///      files (html, txt, …) that live inside the plugins folder tree.
-        ///   2. For each unique plugin folder (the direct child of "plugins"), look for
-        ///      manifest.json on disk.
-        ///   3. Parse the manifest's "name" and "main" fields (simple hand-rolled parse —
+        ///   2. For each hit, walk UP from the file's own directory towards "plugins\" looking
+        ///      for a manifest.json. Plugin folders are NOT necessarily direct children of
+        ///      "plugins\" — the real Otzaria layout nests them as
+        ///      "plugins\installed\{id}\current\", so a fixed depth would never find them.
+        ///   3. Parse the manifest's "name" and entry-point fields (simple hand-rolled parse —
         ///      no System.Text.Json to keep the DocumentLocator library dependency-free).
-        ///   4. Resolve the entry-point path: manifest["main"] relative to the plugin folder,
-        ///      defaulting to "index.html" when absent.
+        ///   4. Resolve the entry point: "entrypoint" (the key Otzaria actually emits), with
+        ///      "main" accepted as a fallback, defaulting to "index.html" when neither is set.
         ///   5. Re-index that document (UpdateDocument) with addin_name =
         ///      "תוסף אוצריא: {name}" so the prefix is baked into the indexed value and
         ///      users can find addins by searching any word in that string.
@@ -554,22 +556,40 @@ namespace DocumentLocator
             var hits = Search("otzaria\\plugins", null, int.MaxValue, out ignored);
             if (hits.Count == 0) return;
 
-            // Collect the unique direct-child plugin folders (one level below "plugins\").
+            // Collect the unique folders that actually contain a manifest.json.
+            //
+            // The plugin folder is NOT at a predictable depth below "plugins\": the real
+            // Otzaria layout is "plugins\installed\{plugin-id}\current\manifest.json", while
+            // a hand-dropped plugin may sit directly in "plugins\{name}\". So instead of
+            // slicing a fixed number of segments, walk up from each indexed file towards
+            // "plugins\" and take the first directory that has a manifest.json in it.
             var pluginFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var hit in hits)
             {
-                // hit.Path is the full lowercased path, e.g. "c:\otzaria\plugins\myplugin\index.html"
-                // We want "c:\otzaria\plugins\myplugin"
+                // hit.Path is the full lowercased path of an indexed file inside the tree.
                 string fullPath = hit.Path;
                 int pluginsIdx = fullPath.IndexOf("\\plugins\\", StringComparison.OrdinalIgnoreCase);
                 if (pluginsIdx < 0) continue;
-                // Find the end of the first path segment after "plugins\"
-                int segStart = pluginsIdx + "\\plugins\\".Length;
-                int segEnd   = fullPath.IndexOf('\\', segStart);
-                string pluginFolder = segEnd >= 0
-                    ? fullPath.Substring(0, segEnd)
-                    : fullPath; // manifest.json is directly in plugins\ — unusual but safe
-                pluginFolders.Add(pluginFolder);
+
+                // Everything at or below "plugins\" is fair game; stop once we walk past it.
+                string stopAt = fullPath.Substring(0, pluginsIdx + "\\plugins".Length);
+
+                string dir;
+                try { dir = System.IO.Path.GetDirectoryName(fullPath); }
+                catch { continue; }
+
+                while (!string.IsNullOrEmpty(dir) &&
+                       dir.Length > stopAt.Length &&
+                       dir.StartsWith(stopAt, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (System.IO.File.Exists(System.IO.Path.Combine(dir, "manifest.json")))
+                    {
+                        pluginFolders.Add(dir);
+                        break;
+                    }
+                    try { dir = System.IO.Path.GetDirectoryName(dir); }
+                    catch { break; }
+                }
             }
 
             int enriched = 0;
@@ -583,15 +603,18 @@ namespace DocumentLocator
                 catch { continue; }
 
                 string name = ReadJsonStringField(json, "name");
-                string main = ReadJsonStringField(json, "main");
+                // Otzaria manifests declare the entry point as "entrypoint"; accept "main"
+                // as a fallback for plugins following the more common JS convention.
+                string entry = ReadJsonStringField(json, "entrypoint")
+                            ?? ReadJsonStringField(json, "main");
 
                 if (string.IsNullOrWhiteSpace(name)) continue;
 
-                // Resolve the entry-point file. "main" may be a relative path like
+                // Resolve the entry-point file. The value may be a relative path like
                 // "dist/app.html" or just "index.html". Normalise separators.
-                string entryPointRelative = string.IsNullOrWhiteSpace(main)
+                string entryPointRelative = string.IsNullOrWhiteSpace(entry)
                     ? "index.html"
-                    : main.Replace('/', '\\').TrimStart('\\');
+                    : entry.Replace('/', '\\').TrimStart('\\');
 
                 string entryPointPath = System.IO.Path.Combine(pluginFolder, entryPointRelative)
                                                        .ToLowerInvariant();
