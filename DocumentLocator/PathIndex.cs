@@ -63,6 +63,15 @@ namespace DocumentLocator
         private readonly List<Thread> _liveThreads = new List<Thread>();
         private volatile bool _liveUpdatesStopped;
 
+        // Drives indexed WITHOUT a live USN watcher (volume handle refused — not elevated).
+        // Guarded by the _liveThreads lock, which already serialises live-update state.
+        private readonly List<char> _unwatchedDrives = new List<char>();
+
+        // Periodic-rescan state (the unelevated staleness mitigation). Guarded by _rescanLock.
+        private readonly object _rescanLock = new object();
+        private Thread _rescanThread;
+        private DateTime _lastRescanUtc = DateTime.MinValue;
+
         // ── Construction ──────────────────────────────────────────────────────────
 
         public PathIndex(string indexPath)
@@ -719,6 +728,16 @@ namespace DocumentLocator
                     UsnJournal.Cursor cursor;
                     if (!UsnJournal.TryLoadCursor(_indexPath, letter, out cursor)) continue;
 
+                    // Probe here, not just inside the loop, so callers can tell whether
+                    // the USN watcher is actually live on this drive. Without this the
+                    // thread starts, returns immediately, and the index silently goes
+                    // stale with nothing reporting that it happened.
+                    if (!UsnJournal.CanOpenVolume(letter))
+                    {
+                        _unwatchedDrives.Add(letter);
+                        continue;
+                    }
+
                     var thread = new Thread(() => LiveUpdateLoop(letter, cursor, ct, onError))
                     {
                         IsBackground = true,
@@ -731,15 +750,143 @@ namespace DocumentLocator
         }
 
         /// <summary>
+        /// NTFS drives that were indexed but have no live USN watcher, because the volume
+        /// handle was refused (process not elevated). For these the index is a
+        /// point-in-time snapshot — nothing tracks changes after the build, so
+        /// <see cref="StartPeriodicRescan"/> is what keeps it current.
+        /// </summary>
+        private bool HasUnwatchedDrives
+        {
+            get { lock (_liveThreads) return _unwatchedDrives.Count > 0; }
+        }
+
+        /// <summary>
+        /// Starts a background timer that periodically rebuilds the index, to recover the
+        /// changes a missing USN watcher cannot see.
+        ///
+        /// This is the mitigation for running unelevated, and it is the same design the
+        /// Everything search engine uses for its no-NTFS "Folder Indexing" mode, whose
+        /// documented behaviour is worth restating because it sets the honest expectation:
+        ///   * "Almost all changes are detected, but changes can be missed if too many
+        ///     occur in a short time."
+        ///   * It rescans when its change buffer overflows ("Rescan on full buffer").
+        ///   * It rescans folder indexes daily (Everything uses 3 AM), and if the machine
+        ///     was off at that time, on the next run instead.
+        ///
+        /// So a rescan is a correctness backstop, not a nicety: without it an unelevated
+        /// index is frozen at build time forever. With it, staleness is bounded by
+        /// <paramref name="interval"/>.
+        ///
+        /// No-ops when every indexed drive already has a live USN watcher — an elevated
+        /// process gets exact deltas and must not pay for whole-drive rescans. Also
+        /// no-ops if called twice.
+        ///
+        /// Production registers this indexer as a LocalSystem service, so the no-op branch
+        /// is the normal one there. This is NOT dead code: it carries the dev rig (spawned
+        /// from an ordinary terminal) and any run where elevation was declined or lost.
+        /// Note it bounds staleness only — it cannot restore COVERAGE, since an unelevated
+        /// crawl never sees ACL-protected trees in the first place.
+        ///
+        /// <paramref name="interval"/> bounds how stale the index can get. Daily is a
+        /// reasonable default: a rescan is a full crawl, so it is far too expensive to run
+        /// often. <paramref name="onRescan"/> is invoked (on the rescan thread) before each
+        /// pass so callers can log it; exceptions from the rebuild are passed to
+        /// <paramref name="onError"/> and the loop continues.
+        /// </summary>
+        public void StartPeriodicRescan(
+            TimeSpan interval,
+            CancellationToken ct,
+            Action<string> onRescan = null,
+            Action<string, Exception> onError = null)
+        {
+            if (_liveUpdatesStopped) return;
+
+            // Elevated (or nothing indexed) — deltas are exact, a rescan would be waste.
+            if (!HasUnwatchedDrives) return;
+
+            if (interval <= TimeSpan.Zero) return;
+
+            lock (_rescanLock)
+            {
+                if (_rescanThread != null) return; // already running
+
+                _rescanThread = new Thread(() => RescanLoop(interval, ct, onRescan, onError))
+                {
+                    IsBackground = true,
+                    Name = "pathindex-rescan",
+                };
+                _rescanThread.Start();
+            }
+        }
+
+        /// <summary>
+        /// Sleeps in short slices so cancellation is responsive, and rebuilds whenever a
+        /// full interval has elapsed since the last rescan.
+        ///
+        /// Deliberately does NOT rescan immediately on start: Build has just run, so the
+        /// index is fresh. The first rescan lands one interval later.
+        /// </summary>
+        private void RescanLoop(
+            TimeSpan interval,
+            CancellationToken ct,
+            Action<string> onRescan,
+            Action<string, Exception> onError)
+        {
+            lock (_rescanLock) _lastRescanUtc = DateTime.UtcNow;
+
+            // Poll in slices rather than one long sleep: a machine that suspends and
+            // resumes must not skip a rescan, and cancellation must not wait a full day.
+            var slice = TimeSpan.FromMinutes(1);
+
+            while (!ct.IsCancellationRequested && !_liveUpdatesStopped)
+            {
+                try
+                {
+                    if (ct.WaitHandle.WaitOne(slice)) return; // cancelled
+                }
+                catch (ObjectDisposedException) { return; }
+
+                if (ct.IsCancellationRequested || _liveUpdatesStopped) return;
+
+                DateTime last;
+                lock (_rescanLock) last = _lastRescanUtc;
+                if (DateTime.UtcNow - last < interval) continue;
+
+                try
+                {
+                    onRescan?.Invoke("Rescanning file index (no live file-system watcher)");
+
+                    Build(null, ct);
+                }
+                catch (OperationCanceledException) { return; }
+                catch (Exception ex)
+                {
+                    onError?.Invoke("Periodic index rescan failed", ex);
+                }
+                finally
+                {
+                    // Stamp even on failure so a persistently failing rescan retries on
+                    // the next interval instead of spinning every minute.
+                    lock (_rescanLock) _lastRescanUtc = DateTime.UtcNow;
+                }
+            }
+        }
+
+        /// <summary>
         /// The per-drive live-update loop. Blocks on FSCTL_READ_USN_JOURNAL (kernel
         /// wait, zero CPU) until records arrive, then applies the delta. Exits cleanly
         /// when the CancellationToken is cancelled (which causes the volume handle to
         /// be closed, unblocking the kernel wait immediately).
         ///
-        /// Exits silently (no error callback) when the volume cannot be opened —
-        /// which happens when the process is not elevated. In that case the index is
-        /// still built via FallbackCrawler at startup; it just won't receive live
-        /// updates while running (acceptable for a non-admin process).
+        /// Exits silently (no error callback) when the volume cannot be opened — which
+        /// happens when the process is not elevated. <see cref="StartLiveUpdates"/>
+        /// pre-screens for that and skips starting this loop at all, so reaching the check
+        /// here means access was lost after the pre-screen. The re-check is kept because it
+        /// is cheap and this loop must never hammer onError on an inaccessible volume.
+        ///
+        /// Note the index is NOT self-maintaining without this loop: the build still
+        /// happens (via FallbackCrawler), but nothing tracks changes afterwards. See
+        /// <see cref="StartPeriodicRescan"/> for the fallback that bounds staleness.
         /// </summary>
         private void LiveUpdateLoop(
             char driveLetter, UsnJournal.Cursor cursor,
@@ -880,6 +1027,7 @@ namespace DocumentLocator
 
         public void Dispose()
         {
+            // Also stops the periodic-rescan loop, which polls this flag between slices.
             _liveUpdatesStopped = true;
             _searcherManager?.Dispose();
             _writer?.Dispose();
