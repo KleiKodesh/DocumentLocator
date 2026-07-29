@@ -1,10 +1,15 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 
-[assembly: AssemblyTitle("DocumentLocator.Service")]
-[assembly: AssemblyDescription("Document Locator Service — Windows Service that builds a Lucene index of document paths and serves searches over a named pipe.")]
-[assembly: AssemblyCompany("")]
-[assembly: AssemblyProduct("DocumentLocator")]
+// AssemblyTitle becomes the Win32 FileDescription, which is the program name Windows
+// shows in the UAC consent dialog — this exe elevates for --install/--uninstall (SCM
+// registration needs admin), so keep it Hebrew or the prompt reads as an unrecognised
+// English internal name. Same reason Company is set: it fills the publisher line for an
+// unsigned exe. The technical description moves to AssemblyDescription's own line below.
+[assembly: AssemblyTitle("כלי קודש")]
+[assembly: AssemblyDescription("שירות אינדוקס קבצים — כלי קודש")]
+[assembly: AssemblyCompany("כלי קודש")]
+[assembly: AssemblyProduct("כלי קודש")]
 [assembly: AssemblyCopyright("")]
 [assembly: ComVisible(false)]
 [assembly: AssemblyVersion("1.0.0.0")]
