@@ -125,7 +125,7 @@
     DLLs the service already depends on, just bundled inside the exe as well.
   -->
   <ItemGroup>
-    <EmbeddedResource Include="..\DocumentLocator\bin\$(CoreLibOutputPath)DocumentLocator.dll">
+    <EmbeddedResource Include="..\DocumentLocator\bin\$(CoreLibOutputPath)net48\DocumentLocator.dll">
       <LogicalName>DocumentLocator.Service.Lib.DocumentLocator.dll</LogicalName>
     </EmbeddedResource>
     <EmbeddedResource Include="..\packages\Lucene.Net.4.8.0-beta00016\lib\net45\Lucene.Net.dll">

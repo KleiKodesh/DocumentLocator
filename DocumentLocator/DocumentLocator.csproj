@@ -1,77 +1,78 @@
-<Project>
+<Project Sdk="Microsoft.NET.Sdk">
   <!--
-    Multi-targeted library: net48 (DocumentLocator.Service.exe host) + net10.0 (KitveiHakodeshService).
+    Multi-targeted library: net48 (DocumentLocator.Service.exe host) + net10.0-windows
+    (KitveiHakodeshService — calls PathIndex directly in-process, no named pipe).
+
     Core index logic (PathIndex, crawlers, USN journal) compiles on both targets.
-    Pipe/service-specific files (PipeProtocol, PipeClient, ServiceSetup) are only
-    included in the net48 build — KitveiHakodeshService calls PathIndex directly
-    and has no use for the named-pipe wire format.
+    Pipe/service-specific files (PipeProtocol, PipeClient, ServiceSetup) are excluded
+    from the net10.0-windows build — KitveiHakodeshService has no use for them.
   -->
-  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props"
-          Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
 
   <PropertyGroup>
-    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
-    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
-    <ProjectGuid>{A1B2C3D4-E5F6-47A8-B9C0-D1E2F3A4B5C6}</ProjectGuid>
+    <TargetFrameworks>net48;net10.0-windows</TargetFrameworks>
     <OutputType>Library</OutputType>
-    <AppDesignerFolder>Properties</AppDesignerFolder>
     <RootNamespace>DocumentLocator</RootNamespace>
     <AssemblyName>DocumentLocator</AssemblyName>
-    <!-- Build both targets from the same sources; net48 is the primary for the service
-         exe; net10.0 is consumed by KitveiHakodeshService (in-process, no pipe). -->
-    <TargetFrameworks>net48;net10.0-windows</TargetFrameworks>
-    <FileAlignment>512</FileAlignment>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
     <Deterministic>true</Deterministic>
-    <!-- P/Invokes in MftCrawler/UsnJournal — unsafe blocks needed on all targets. -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <!-- net10 AOT: keep Lucene codec discovery metadata. -->
-    <Nullable>enable</Nullable>
-  </PropertyGroup>
-
-  <PropertyGroup Condition=" '$(Configuration)' == 'Debug' ">
-    <DebugSymbols>true</DebugSymbols>
-    <DebugType>full</DebugType>
-    <Optimize>false</Optimize>
-    <OutputPath>bin\Debug\$(TargetFramework)\</OutputPath>
-    <DefineConstants>DEBUG;TRACE</DefineConstants>
-    <ErrorReport>prompt</ErrorReport>
-    <WarningLevel>4</WarningLevel>
-  </PropertyGroup>
-
-  <PropertyGroup Condition=" '$(Configuration)' == 'Release' ">
+    <!--
+      Always AnyCPU, even when the solution builds this project under Platform=x64/x86.
+      The library is pure managed code (the P/Invokes in MftCrawler/UsnJournal bind at
+      runtime), so it has no reason to carry an architecture stamp. It must stay
+      architecture-neutral because DocumentLocator.Service.exe is itself AnyCPU and
+      loads this DLL from an embedded resource via Assembly.Load — an x86- or
+      AMD64-stamped copy throws BadImageFormatException in a host of the other bitness.
+    -->
     <PlatformTarget>AnyCPU</PlatformTarget>
-    <DebugType>pdbonly</DebugType>
-    <Optimize>true</Optimize>
-    <OutputPath>bin\Release\$(TargetFramework)\</OutputPath>
-    <DefineConstants>TRACE</DefineConstants>
-    <ErrorReport>prompt</ErrorReport>
-    <WarningLevel>4</WarningLevel>
+    <!-- Keep GenerateAssemblyInfo false — the existing Properties\AssemblyInfo.cs
+         carries the attributes; the SDK would otherwise emit duplicates. -->
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <!-- Append TFM to output path so net48 lands in bin\<cfg>\net48\
+         and net10.0-windows lands in bin\<cfg>\net10.0-windows\.
+         DocumentLocator.Service.csproj EmbeddedResource path matches. -->
+    <AppendTargetFrameworkToOutputPath>true</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
 
-  <!-- ── Source files ─────────────────────────────────────────────────────── -->
+  <!--
+    Output layout must stay platform-suffixed (bin\Release-x64\, bin\Release-x86\)
+    rather than the SDK default bin\<Platform>\<Configuration>\. The solution builds
+    this library once per platform, and DocumentLocator.Service.csproj embeds the
+    resulting net48 DLL as a resource via its own $(CoreLibOutputPath) — the two
+    projects must agree on the folder name. Without this, an x64 build lands in
+    bin\x64\Release\net48\ and the Service fails with CS1566 (resource not found).
+  -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' And '$(Platform)' == 'AnyCPU'">
+    <OutputPath>bin\Release\</OutputPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' And '$(Platform)' != 'AnyCPU'">
+    <OutputPath>bin\Release-$(Platform)\</OutputPath>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+    <OutputPath>bin\Debug\</OutputPath>
+  </PropertyGroup>
 
-  <ItemGroup>
-    <!-- Core index logic — compiled on all target frameworks. -->
-    <Compile Include="ExcludedFoldersPersistence.cs" />
-    <Compile Include="FallbackCrawler.cs" />
-    <Compile Include="IdleGuard.cs" />
-    <Compile Include="MftCrawler.cs" />
-    <Compile Include="PathIndex.cs" />
-    <Compile Include="UsnJournal.cs" />
-    <Compile Include="Properties\AssemblyInfo.cs" />
+  <!-- Nullable only on the modern target — net48 defaults to C# 7.3 which rejects it.
+       WarningsNotAsErrors and NoWarn suppress the annotation warnings on existing code
+       that wasn't written with nullable in mind (the library was net48-only originally). -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Nullable>enable</Nullable>
+    <NoWarn>$(NoWarn);CS8600;CS8601;CS8602;CS8603;CS8604;CS8605;CS8625</NoWarn>
+  </PropertyGroup>
+
+  <!-- ── Source files ──────────────────────────────────────────────────────── -->
+
+  <!-- SDK auto-includes all .cs files; exclude the ones that should only compile on net48. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Remove="PipeClient.cs" />
+    <Compile Remove="PipeProtocol.cs" />
+    <Compile Remove="ServiceSetup.cs" />
   </ItemGroup>
 
-  <!-- Pipe/service files — only needed by the DocumentLocator service exe and its
-       clients. Not needed by KitveiHakodeshService which calls PathIndex directly. -->
-  <ItemGroup Condition=" '$(TargetFramework)' == 'net48' ">
-    <Compile Include="PipeClient.cs" />
-    <Compile Include="PipeProtocol.cs" />
-    <Compile Include="ServiceSetup.cs" />
-  </ItemGroup>
+  <!-- ── net48 references (existing packages/ folder, HintPath) ────────────── -->
 
-  <!-- ── net48 references (existing HintPath-based NuGet packages) ────────── -->
-
-  <ItemGroup Condition=" '$(TargetFramework)' == 'net48' ">
+  <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
     <Reference Include="J2N, Version=2.0.0.0, Culture=neutral, PublicKeyToken=f39447d697a969af">
       <HintPath>..\packages\J2N.2.0.0\lib\net45\J2N.dll</HintPath>
     </Reference>
@@ -121,35 +122,14 @@
     </Reference>
     <Reference Include="System.Xml" />
     <Reference Include="System.Xml.Linq" />
+    <Analyzer Include="..\packages\Lucene.Net.4.8.0-beta00016\analyzers\dotnet\cs\Lucene.Net.CodeAnalysis.CSharp.dll" />
   </ItemGroup>
 
-  <!-- ── net10 references (NuGet packages via SDK-style PackageReference) ─── -->
+  <!-- ── net10.0-windows references (NuGet PackageReference) ──────────────── -->
 
-  <ItemGroup Condition=" '$(TargetFramework)' == 'net10.0-windows' ">
-    <!-- netstandard2.0 builds of both packages are compatible with net10. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
     <PackageReference Include="Lucene.Net" Version="4.8.0-beta00016" />
     <PackageReference Include="J2N" Version="2.0.0" />
   </ItemGroup>
-
-  <!-- ── Lucene code analyser (net48 only — the analyser targets net45) ───── -->
-
-  <ItemGroup Condition=" '$(TargetFramework)' == 'net48' ">
-    <Analyzer Include="..\packages\Lucene.Net.4.8.0-beta00016\analyzers\dotnet\cs\Lucene.Net.CodeAnalysis.CSharp.dll" />
-    <None Include="app.config" />
-    <None Include="packages.config" />
-  </ItemGroup>
-
-  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
-
-  <Import Project="..\..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets"
-          Condition="Exists('..\..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets')" />
-
-  <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
-    <PropertyGroup>
-      <ErrorText>This project references NuGet package(s) that are missing on this computer. Use NuGet Package Restore to download them.  For more information, see http://go.microsoft.com/fwlink/?LinkID=322105. The missing file is {0}.</ErrorText>
-    </PropertyGroup>
-    <Error Condition="!Exists('..\..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets')"
-           Text="$([System.String]::Format('$(ErrorText)', '..\..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets'))" />
-  </Target>
 
 </Project>
