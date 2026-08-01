@@ -390,28 +390,13 @@ namespace DocumentLocator.Service
                     int total;
                     var results = _index.Search(q, drive, effectiveLimit, out total);
 
-                    // Apply user-defined folder exclusions at search time.
-                    // This is intentionally done after the Lucene query so that changes
-                    // to the exclusion list take effect immediately without a rebuild.
-                    var excluded = ExcludedFoldersPersistence.Load(PathIndex.DefaultIndexPath);
-                    if (excluded.Count > 0)
-                    {
-                        var filtered = new System.Collections.Generic.List<PathEntry>(results.Count);
-                        foreach (var entry in results)
-                        {
-                            bool skip = false;
-                            foreach (string prefix in excluded)
-                            {
-                                if (entry.Path.StartsWith(prefix.ToLowerInvariant(),
-                                        StringComparison.OrdinalIgnoreCase))
-                                { skip = true; break; }
-                            }
-                            if (!skip) filtered.Add(entry);
-                        }
-                        total = total - (results.Count - filtered.Count);
-                        if (total < 0) total = filtered.Count;
-                        results = filtered;
-                    }
+                    // Apply user-defined folder exclusions at search time — owned by the
+                    // library so this host and KitveiHakodeshService behave identically.
+                    // Done after the Lucene query so list edits take effect with no rebuild.
+                    results = ExcludedFoldersPersistence.Filter(
+                        results,
+                        ExcludedFoldersPersistence.Load(PathIndex.DefaultIndexPath),
+                        ref total);
 
                     PipeProtocol.WriteFrame(pipe,
                         PipeProtocol.MakeSearchResponse(results, total));

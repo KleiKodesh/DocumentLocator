@@ -43,6 +43,7 @@
          Do NOT add them directly here — that creates version-mismatch risks. -->
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="ExcludedFoldersTests.cs" />
     <Compile Include="FullPipelineTests.cs" />
     <Compile Include="IdleGuardTests.cs" />
     <Compile Include="NTFSSearchEngineTests.cs" />

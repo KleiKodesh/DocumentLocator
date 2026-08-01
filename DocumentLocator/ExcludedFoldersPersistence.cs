@@ -6,8 +6,8 @@ using System.Text;
 namespace DocumentLocator
 {
     /// <summary>
-    /// Reads and writes the user-defined excluded folders list that lives next to
-    /// the Lucene index.
+    /// Owns the user-defined excluded folders feature end to end: reading and writing
+    /// the list, and applying it to search results.
     ///
     /// File: {indexPath}\excluded_folders.json
     /// Format: a plain JSON array of absolute path strings, e.g.
@@ -15,7 +15,15 @@ namespace DocumentLocator
     ///
     /// No external JSON library is used — the file format is simple enough to
     /// parse and emit with the same minimal hand-rolled JSON helpers already
-    /// used in PipeProtocol.
+    /// used in PipeProtocol. Keeping it dependency-free is deliberate: the file is
+    /// human-readable and hand-editable, and the library compiles for both net48
+    /// and net10.0-windows without dragging in a serializer.
+    ///
+    /// EVERY host must go through this class — both the net48 DocumentLocator.Service
+    /// (named pipe) and the net10 KitveiHakodeshService (in-process, which also backs
+    /// the Vue settings dialog). The exclusion list is applied at SEARCH time, never
+    /// baked into the index, so an edit takes effect on the next query with no rebuild.
+    /// Do not re-implement the prefix test in a host — a second copy will drift.
     ///
     /// Thread safety: Load/Save are called only from the service thread or from
     /// a dedicated handler thread — no concurrent access is expected. Callers
@@ -65,6 +73,66 @@ namespace DocumentLocator
             Directory.CreateDirectory(indexPath);
             string json = BuildJsonStringArray(folders);
             File.WriteAllText(FilePath(indexPath), json, Encoding.UTF8);
+        }
+
+        // ── Filtering ─────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// True when <paramref name="path"/> sits inside one of <paramref name="excludedFolders"/>.
+        ///
+        /// An excluded folder covers every descendant but NOT a sibling whose name merely
+        /// starts with the same characters: excluding "C:\Foo" hides "C:\Foo\a.pdf" and
+        /// "C:\Foo" itself, but never "C:\FooBar\a.pdf". That separator boundary check is
+        /// the reason this belongs in one shared place — a naive StartsWith gets it wrong.
+        ///
+        /// Comparison is case-insensitive (Windows paths). Trailing separators on the
+        /// configured folder are ignored, so "D:\Temp\" and "D:\Temp" behave identically.
+        /// </summary>
+        public static bool IsExcluded(string path, IList<string> excludedFolders)
+        {
+            if (string.IsNullOrEmpty(path) || excludedFolders == null) return false;
+
+            for (int i = 0; i < excludedFolders.Count; i++)
+            {
+                string folder = excludedFolders[i];
+                if (string.IsNullOrEmpty(folder)) continue;
+
+                string prefix = folder.TrimEnd('\\', '/');
+                if (prefix.Length == 0) continue;
+                if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+
+                // Exact match (the folder itself), or a real child under a separator.
+                if (path.Length == prefix.Length) return true;
+                char boundary = path[prefix.Length];
+                if (boundary == '\\' || boundary == '/') return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Removes every entry whose path is excluded, and reduces <paramref name="total"/>
+        /// by the number dropped so callers can still report "showing X of Y" honestly.
+        ///
+        /// Returns the input list unchanged when nothing is excluded (no allocation in the
+        /// common case). <paramref name="total"/> never goes below the surviving count.
+        /// </summary>
+        public static List<PathEntry> Filter(
+            List<PathEntry> entries, IList<string> excludedFolders, ref int total)
+        {
+            if (entries == null || entries.Count == 0) return entries;
+            if (excludedFolders == null || excludedFolders.Count == 0) return entries;
+
+            var kept = new List<PathEntry>(entries.Count);
+            foreach (var entry in entries)
+            {
+                if (!IsExcluded(entry.Path, excludedFolders)) kept.Add(entry);
+            }
+
+            if (kept.Count == entries.Count) return entries; // nothing dropped
+
+            total -= entries.Count - kept.Count;
+            if (total < kept.Count) total = kept.Count;
+            return kept;
         }
 
         // ── JSON helpers (no external library) ────────────────────────────────────
