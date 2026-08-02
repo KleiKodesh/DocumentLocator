@@ -27,7 +27,8 @@ namespace DocumentLocator
         private const LuceneVersion VERSION        = LuceneVersion.LUCENE_48;
         private const string        FLD_PATH      = "path";
         private const string        FLD_DATE      = "date";       // last-write time as Unix ms (stored, not indexed)
-        private const string        FLD_ADDIN_NAME = "addin_name"; // optional: "תוסף אוצריא: {name}" (indexed + stored)
+        private const string        FLD_ADDIN_NAME = "addin_name"; // optional: "תוסף אוצריא: {name}" (indexed + stored, lower-cased)
+        private const string        FLD_ADDIN_NAME_DISPLAY = "addin_name_display"; // same value, original case, stored only
 
         /// <summary>
         /// If the USN journal delta for a drive contains more than this fraction
@@ -357,9 +358,15 @@ namespace DocumentLocator
         //   AddinNameFieldType — indexed (DOCS_ONLY) + stored; same shape as PathFieldType.
         //                        Only added to Otzaria addin documents — Lucene fields are optional
         //                        per-document so non-addin docs simply have no addin_name field.
+        //   AddinNameDisplayFieldType — stored only (not indexed); the manifest's name in its
+        //                        ORIGINAL case. addin_name itself must stay lower-cased because
+        //                        WildcardQuery matches the raw term, but that value then reaches
+        //                        the UI as a tab title, where "MyTool" must not read "mytool".
+        //                        Paths have the same lower-casing but are a separate concern.
         private static readonly FieldType PathFieldType      = BuildPathFieldType();
         private static readonly FieldType DateFieldType      = BuildDateFieldType();
         private static readonly FieldType AddinNameFieldType = BuildAddinNameFieldType();
+        private static readonly FieldType AddinNameDisplayFieldType = BuildAddinNameDisplayFieldType();
 
         private static FieldType BuildPathFieldType()
         {
@@ -376,6 +383,19 @@ namespace DocumentLocator
 
         private static FieldType BuildDateFieldType()
         {
+            var ft = new FieldType();
+            ft.IsIndexed        = false;
+            ft.IsStored         = true;
+            ft.IsTokenized      = false;
+            ft.OmitNorms        = true;
+            ft.StoreTermVectors = false;
+            ft.Freeze();
+            return ft;
+        }
+
+        private static FieldType BuildAddinNameDisplayFieldType()
+        {
+            // Stored only — never searched. addin_name carries the searchable copy.
             var ft = new FieldType();
             ft.IsIndexed        = false;
             ft.IsStored         = true;
@@ -428,7 +448,10 @@ namespace DocumentLocator
             // Non-addin documents simply have no addin_name field — Lucene fields are
             // per-document optional so this costs nothing for the vast majority of docs.
             if (!string.IsNullOrEmpty(addinName))
+            {
                 doc.Add(new Field(FLD_ADDIN_NAME, addinName.ToLowerInvariant(), AddinNameFieldType));
+                doc.Add(new Field(FLD_ADDIN_NAME_DISPLAY, addinName, AddinNameDisplayFieldType));
+            }
             return doc;
         }
 
@@ -498,7 +521,11 @@ namespace DocumentLocator
                     var doc       = searcher.Doc(topDocs.ScoreDocs[i].Doc);
                     string path      = doc.Get(FLD_PATH);
                     string date      = doc.Get(FLD_DATE) ?? "0";
-                    string addinName = doc.Get(FLD_ADDIN_NAME) ?? "";
+                    // Prefer the original-case copy; fall back to the lower-cased searchable
+                    // one so an index built before that field existed still returns a name.
+                    string addinName = doc.Get(FLD_ADDIN_NAME_DISPLAY)
+                                    ?? doc.Get(FLD_ADDIN_NAME)
+                                    ?? "";
                     results.Add(new PathEntry(path, date, addinName));
                 }
             }
