@@ -233,16 +233,24 @@ namespace DocumentLocator
             => AllowedExtensions.Contains(Path.GetExtension(fileName));
 
         /// <summary>
-        /// Enumerates every path on the given NTFS volume by reading the MFT directly.
-        /// Paths are yielded lower-cased (Lucene index stores them lower-cased for
-        /// case-insensitive matching).
+        /// Reads every path on the given NTFS volume from the MFT directly and returns them
+        /// as a complete list. Paths are lower-cased (the Lucene index stores them lower-cased
+        /// for case-insensitive matching).
         /// <paramref name="progress"/> receives the running count of entries read.
+        /// Runs eagerly and throws at call time, not on first enumeration — see the note in
+        /// the body for why this must not become an iterator again.
         /// </summary>
         public static IEnumerable<string> EnumeratePaths(
             char              driveLetter,
             Action<int>       progress = null,
             CancellationToken ct       = default)
         {
+            // NOT an iterator: everything that owns a resource happens here, eagerly, so the
+            // volume handle is opened AND closed within this call. An iterator's try/finally
+            // only runs when the enumerator is disposed, so a caller doing .First()/.Take(n)/
+            // .Any() — or abandoning the enumerator — would strand the volume handle and the
+            // whole MFT snapshot (hundreds of MB). Since the MFT read completed before the
+            // first yield anyway, deferring bought nothing and risked exactly that.
             char drive = char.ToUpper(driveLetter);
 
             IntPtr hVol = CreateFileW(
@@ -258,6 +266,7 @@ namespace DocumentLocator
                     $"Cannot open volume {drive}: (error {Marshal.GetLastWin32Error()}). " +
                     "Run as Administrator.");
 
+            Dictionary<ulong, MftEntry> entries;
             try
             {
                 // Verify NTFS
@@ -274,25 +283,29 @@ namespace DocumentLocator
                 finally { Marshal.FreeHGlobal(volBuf); }
 
                 // Pass 1: read all MFT records into a flat dictionary (frn → name + parent)
-                var entries = ReadMftEntries(hVol, progress, ct);
-
-                // Pass 2: resolve full paths for matching files.
-                // Directories were kept only for parent chain resolution — skip them here.
-                // Extension filtering already happened in Pass 1.
-                string root = drive + ":";
-                foreach (var entry in entries.Values)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (entry.IsDirectory) continue;
-                    string fullPath = BuildPath(entry, entries, root);
-                    if (IsInSkippedDirectory(fullPath)) continue;
-                    yield return fullPath.ToLowerInvariant();
-                }
+                entries = ReadMftEntries(hVol, progress, ct);
             }
             finally
             {
+                // The handle is only needed for the MFT read above — path resolution is pure
+                // dictionary work — so release it as early as possible.
                 CloseHandle(hVol);
             }
+
+            // Pass 2: resolve full paths for matching files.
+            // Directories were kept only for parent chain resolution — skip them here.
+            // Extension filtering already happened in Pass 1.
+            var results = new List<string>();
+            string root = drive + ":";
+            foreach (var entry in entries.Values)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (entry.IsDirectory) continue;
+                string fullPath = BuildPath(entry, entries, root);
+                if (IsInSkippedDirectory(fullPath)) continue;
+                results.Add(fullPath.ToLowerInvariant());
+            }
+            return results;
         }
 
         // ── MFT reading ───────────────────────────────────────────────────────────
