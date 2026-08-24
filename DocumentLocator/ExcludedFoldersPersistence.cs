@@ -9,7 +9,11 @@ namespace DocumentLocator
     /// Owns the user-defined excluded folders feature end to end: reading and writing
     /// the list, and applying it to search results.
     ///
-    /// File: {indexPath}\excluded_folders.json
+    /// File: the SIBLING of the index directory — {parentOf(indexPath)}\excluded_folders.json.
+    /// It deliberately does NOT live inside {indexPath}: a reindex deletes that directory
+    /// recursively, and any config stored in there is one failed delete away from being
+    /// lost for good. Keeping it outside means a rebuild physically cannot touch it.
+    ///
     /// Format: a plain JSON array of absolute path strings, e.g.
     ///   ["C:\\Users\\Alice\\Downloads","D:\\Temp"]
     ///
@@ -36,22 +40,56 @@ namespace DocumentLocator
         // ── Public API ────────────────────────────────────────────────────────────
 
         /// <summary>
-        /// Returns the path to the excluded-folders file for a given index directory.
-        /// The file may or may not exist.
+        /// Returns the path to the excluded-folders file for a given index directory:
+        /// the file sits NEXT TO that directory, not inside it. The file may or may not exist.
+        ///
+        /// Falls back to inside the index directory only when <paramref name="indexPath"/>
+        /// has no parent (a drive root), which no real deployment uses.
         /// </summary>
         public static string FilePath(string indexPath)
+        {
+            string parent = ParentOf(indexPath);
+            return Path.Combine(string.IsNullOrEmpty(parent) ? indexPath : parent, FileName);
+        }
+
+        /// <summary>
+        /// The legacy location, inside the index directory (everything up to and including
+        /// v9.0.4). Only read, never written — <see cref="Load"/> migrates it forward on
+        /// first sight, so this can be retired once no supported install still has one.
+        /// </summary>
+        private static string LegacyFilePath(string indexPath)
             => Path.Combine(indexPath, FileName);
 
         /// <summary>
         /// Loads the excluded folders list from disk.
         /// Returns an empty list if the file does not exist or cannot be parsed.
         /// Never throws.
+        ///
+        /// Migrates a legacy list found inside the index directory to the current location
+        /// on first read, so an upgrade keeps the user's configuration.
         /// </summary>
         public static List<string> Load(string indexPath)
         {
             string file = FilePath(indexPath);
-            if (!File.Exists(file)) return new List<string>();
+            if (File.Exists(file)) return ReadOrEmpty(file);
 
+            // Nothing at the current location — an older install may still have one
+            // inside the index directory. Adopt it, then write it out where a reindex
+            // cannot reach it. A failed migration write is non-fatal: we still return
+            // the list, and the next Save puts it in the right place.
+            string legacy = LegacyFilePath(indexPath);
+            if (!File.Exists(legacy)) return new List<string>();
+
+            var migrated = ReadOrEmpty(legacy);
+            if (migrated.Count > 0)
+            {
+                try { Save(indexPath, migrated); } catch { /* best effort */ }
+            }
+            return migrated;
+        }
+
+        private static List<string> ReadOrEmpty(string file)
+        {
             try
             {
                 string json = File.ReadAllText(file, Encoding.UTF8);
@@ -65,14 +103,96 @@ namespace DocumentLocator
 
         /// <summary>
         /// Saves the excluded folders list to disk as a UTF-8 JSON array.
-        /// Creates the directory if it does not exist.
+        /// Creates the containing directory if it does not exist.
         /// Throws on I/O failure — callers should handle this.
+        ///
+        /// The write is atomic: the content lands in a sibling .tmp file that is only
+        /// then moved over the real one, so an interrupted write can never leave the
+        /// user with a truncated or empty list.
         /// </summary>
         public static void Save(string indexPath, IEnumerable<string> folders)
         {
-            Directory.CreateDirectory(indexPath);
+            string file = FilePath(indexPath);
+
+            // GetDirectoryName returns "" (not null) for a bare relative path, and
+            // CreateDirectory("") throws — fall back to the index directory in that case.
+            string folder = Path.GetDirectoryName(file);
+            if (!string.IsNullOrEmpty(folder)) Directory.CreateDirectory(folder);
+
             string json = BuildJsonStringArray(folders);
-            File.WriteAllText(FilePath(indexPath), json, Encoding.UTF8);
+
+            // A unique temp name: two hosts saving at once must not write the same staging
+            // file, or one would publish the other's content and the loser would then fail
+            // on a .tmp that no longer exists.
+            string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+
+            File.WriteAllText(temp, json, Encoding.UTF8);
+            try
+            {
+                if (!File.Exists(file))
+                {
+                    // First save — there is nothing to replace.
+                    File.Move(temp, file);
+                    return;
+                }
+
+                // File.Replace preserves the destination's identity and swaps atomically.
+                // The .tmp is always a sibling of the target so the cross-volume case
+                // cannot arise, but some network redirectors refuse Replace outright.
+                try
+                {
+                    File.Replace(temp, file, null);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException
+                                           || ex is PlatformNotSupportedException)
+                {
+                    // Fallback for hosts without Replace. Move the existing list ASIDE rather
+                    // than deleting it: if the move-into-place then fails, deleting first
+                    // would leave the user with NOTHING — the very data loss this whole file
+                    // was restructured to prevent. The old list is only discarded once the
+                    // new one is safely in place.
+                    string backup = file + "." + Guid.NewGuid().ToString("N") + ".bak";
+                    File.Move(file, backup);
+                    try
+                    {
+                        File.Move(temp, file);
+                    }
+                    catch
+                    {
+                        try { File.Move(backup, file); } catch { /* restore failed — .bak remains */ }
+                        throw;
+                    }
+                    try { File.Delete(backup); } catch { /* harmless leftover */ }
+                }
+            }
+            catch
+            {
+                // Only clean up the staging file while the real one is still there. If `file`
+                // is missing, this .tmp may be the only copy of the list left — keep it.
+                try { if (File.Exists(file) && File.Exists(temp)) File.Delete(temp); }
+                catch { /* best effort */ }
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// The directory containing <paramref name="indexPath"/>, or null at a drive root.
+        /// Trailing separators are trimmed first so "…\filesystemindex\" and
+        /// "…\filesystemindex" resolve to the same parent.
+        /// </summary>
+        private static string ParentOf(string indexPath)
+        {
+            if (string.IsNullOrEmpty(indexPath)) return null;
+            try
+            {
+                string trimmed = indexPath.TrimEnd('\\', '/');
+                if (trimmed.Length == 0) return null;
+                return Path.GetDirectoryName(trimmed);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         // ── Filtering ─────────────────────────────────────────────────────────────

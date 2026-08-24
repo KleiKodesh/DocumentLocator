@@ -72,9 +72,11 @@ namespace DocumentLocator.Tests
             Assert.IsFalse(ExcludedFoldersPersistence.IsExcluded(@"C:\Foo\a.pdf", null));
             Assert.IsFalse(ExcludedFoldersPersistence.IsExcluded(@"C:\Foo\a.pdf", new List<string>()));
             Assert.IsFalse(ExcludedFoldersPersistence.IsExcluded(null, new List<string> { @"C:\Foo" }));
-            // A blank entry must never exclude everything.
+            // A blank entry must never exclude everything. "\\" and "/" trim to an EMPTY
+            // prefix, which is the case the length guard exists for — a bare "   " does not
+            // reach it, so test the separators themselves.
             Assert.IsFalse(ExcludedFoldersPersistence.IsExcluded(
-                @"C:\Foo\a.pdf", new List<string> { "", "   \\" }));
+                @"C:\Foo\a.pdf", new List<string> { "", "\\", "/", "   " }));
         }
 
         // ── Filter: result list + total bookkeeping ──────────────────────────────
@@ -149,11 +151,19 @@ namespace DocumentLocator.Tests
 
         // ── JSON round-trip ──────────────────────────────────────────────────────
 
+        /// <summary>
+        /// A scratch root standing in for the install folder, with the index directory
+        /// inside it. The list is written NEXT TO that index directory, so the whole
+        /// root — not just the index — is what a test has to clean up.
+        /// </summary>
+        private static string NewScratchRoot()
+            => Path.Combine(Path.GetTempPath(), "doclocator-excl-" + Path.GetRandomFileName());
+
         [TestMethod]
         public void SaveThenLoad_RoundTripsWindowsPaths()
         {
-            string directory = Path.Combine(
-                Path.GetTempPath(), "doclocator-excl-" + Path.GetRandomFileName());
+            string root      = NewScratchRoot();
+            string indexPath = Path.Combine(root, "filesystemindex");
             try
             {
                 var original = new List<string>
@@ -163,33 +173,187 @@ namespace DocumentLocator.Tests
                     @"C:\תיקייה עברית\מסמכים", // non-ASCII must survive the UTF-8 write
                 };
 
-                ExcludedFoldersPersistence.Save(directory, original);
-                var loaded = ExcludedFoldersPersistence.Load(directory);
+                ExcludedFoldersPersistence.Save(indexPath, original);
+                var loaded = ExcludedFoldersPersistence.Load(indexPath);
 
                 CollectionAssert.AreEqual(original, loaded);
             }
             finally
             {
-                if (Directory.Exists(directory)) Directory.Delete(directory, true);
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [TestMethod]
+        public void Save_OverwritesAnExistingList()
+        {
+            string root      = NewScratchRoot();
+            string indexPath = Path.Combine(root, "filesystemindex");
+            try
+            {
+                // The second Save takes the File.Replace branch rather than File.Move.
+                ExcludedFoldersPersistence.Save(indexPath, new List<string> { @"C:\First" });
+                ExcludedFoldersPersistence.Save(indexPath, new List<string> { @"D:\Second" });
+
+                CollectionAssert.AreEqual(
+                    new List<string> { @"D:\Second" },
+                    ExcludedFoldersPersistence.Load(indexPath));
+
+                // No staging or backup files may be left behind. Temp names are unique per
+                // save, so match on the extension rather than one exact name.
+                string dir = Path.GetDirectoryName(ExcludedFoldersPersistence.FilePath(indexPath));
+                Assert.AreEqual(0, Directory.GetFiles(dir, "*.tmp").Length,
+                    "the staging file should have been moved into place, not left on disk");
+                Assert.AreEqual(0, Directory.GetFiles(dir, "*.bak").Length,
+                    "no backup should survive a successful save");
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [TestMethod]
+        public void Save_LeavesTheExistingListIntact_WhenTheSwapCannotComplete()
+        {
+            // The whole point of the relocation is that the user's list is never destroyed.
+            // Hold the target open so the swap cannot complete, and assert that what is on
+            // disk afterwards is still a READABLE list — never nothing.
+            string root      = NewScratchRoot();
+            string indexPath = Path.Combine(root, "filesystemindex");
+            try
+            {
+                var original = new List<string> { @"D:\PrivateFolder" };
+                ExcludedFoldersPersistence.Save(indexPath, original);
+                string file = ExcludedFoldersPersistence.FilePath(indexPath);
+
+                // An exclusive handle makes File.Replace (and the fallback's move) fail.
+                using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    try { ExcludedFoldersPersistence.Save(indexPath, new List<string> { @"C:\New" }); }
+                    catch { /* failing is fine; losing the list is not */ }
+                }
+
+                Assert.IsTrue(File.Exists(file), "the original list must still be on disk");
+                var after = ExcludedFoldersPersistence.Load(indexPath);
+                Assert.AreEqual(1, after.Count, "the list must not have been emptied");
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
             }
         }
 
         [TestMethod]
         public void Load_MissingFile_ReturnsEmptyList()
         {
-            string directory = Path.Combine(
-                Path.GetTempPath(), "doclocator-excl-missing-" + Path.GetRandomFileName());
-            var loaded = ExcludedFoldersPersistence.Load(directory);
+            string indexPath = Path.Combine(
+                Path.GetTempPath(),
+                "doclocator-excl-missing-" + Path.GetRandomFileName(),
+                "filesystemindex");
+            var loaded = ExcludedFoldersPersistence.Load(indexPath);
             Assert.IsNotNull(loaded);
             Assert.AreEqual(0, loaded.Count);
         }
 
+        // ── Location: the whole point of the fix ─────────────────────────────────
+
         [TestMethod]
-        public void FilePath_IsExcludedFoldersJsonInsideIndexDirectory()
+        public void FilePath_SitsBesideTheIndexDirectory_NotInsideIt()
+        {
+            // Inside the index directory it would be destroyed by the recursive delete
+            // a reindex performs — which is exactly how upgrades used to wipe the list.
+            Assert.AreEqual(
+                Path.Combine(@"C:\KleiKodesh", "excluded_folders.json"),
+                ExcludedFoldersPersistence.FilePath(@"C:\KleiKodesh\filesystemindex"));
+        }
+
+        [TestMethod]
+        public void FilePath_IgnoresATrailingSeparator()
         {
             Assert.AreEqual(
-                Path.Combine(@"C:\index", "excluded_folders.json"),
-                ExcludedFoldersPersistence.FilePath(@"C:\index"));
+                ExcludedFoldersPersistence.FilePath(@"C:\KleiKodesh\filesystemindex"),
+                ExcludedFoldersPersistence.FilePath(@"C:\KleiKodesh\filesystemindex\"));
+        }
+
+        [TestMethod]
+        public void SavedList_SurvivesDeletingTheIndexDirectory()
+        {
+            string root      = NewScratchRoot();
+            string indexPath = Path.Combine(root, "filesystemindex");
+            try
+            {
+                Directory.CreateDirectory(indexPath);
+                File.WriteAllText(Path.Combine(indexPath, "segments.gen"), "index data");
+
+                var original = new List<string> { @"C:\Users\Alice\Downloads" };
+                ExcludedFoldersPersistence.Save(indexPath, original);
+
+                // Exactly what TriggerReindex does on every install.
+                Directory.Delete(indexPath, recursive: true);
+
+                CollectionAssert.AreEqual(original, ExcludedFoldersPersistence.Load(indexPath));
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        // ── Migration from the pre-9.0.5 location ────────────────────────────────
+
+        [TestMethod]
+        public void Load_MigratesAListLeftInsideTheIndexDirectory()
+        {
+            string root      = NewScratchRoot();
+            string indexPath = Path.Combine(root, "filesystemindex");
+            try
+            {
+                // Simulate an upgraded machine: the only copy is the old in-index one.
+                Directory.CreateDirectory(indexPath);
+                File.WriteAllText(
+                    Path.Combine(indexPath, "excluded_folders.json"),
+                    @"[""C:\\Users\\Alice\\Downloads"",""D:\\Temp""]",
+                    System.Text.Encoding.UTF8);
+
+                var loaded = ExcludedFoldersPersistence.Load(indexPath);
+
+                CollectionAssert.AreEqual(
+                    new List<string> { @"C:\Users\Alice\Downloads", @"D:\Temp" }, loaded);
+
+                // and it has been rewritten where a reindex cannot reach it
+                Assert.IsTrue(File.Exists(ExcludedFoldersPersistence.FilePath(indexPath)));
+                Directory.Delete(indexPath, recursive: true);
+                CollectionAssert.AreEqual(loaded, ExcludedFoldersPersistence.Load(indexPath));
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [TestMethod]
+        public void Load_PrefersTheCurrentLocationOverTheLegacyOne()
+        {
+            string root      = NewScratchRoot();
+            string indexPath = Path.Combine(root, "filesystemindex");
+            try
+            {
+                Directory.CreateDirectory(indexPath);
+                File.WriteAllText(
+                    Path.Combine(indexPath, "excluded_folders.json"),
+                    @"[""C:\\Stale""]", System.Text.Encoding.UTF8);
+
+                ExcludedFoldersPersistence.Save(indexPath, new List<string> { @"C:\Current" });
+
+                CollectionAssert.AreEqual(
+                    new List<string> { @"C:\Current" },
+                    ExcludedFoldersPersistence.Load(indexPath));
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
         }
     }
 }
