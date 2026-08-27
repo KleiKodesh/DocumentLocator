@@ -110,6 +110,18 @@
       <Link>DocumentLocator.Service.exe</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <!--
+      The exe is useless without its config: Lucene.Net and J2N are compiled
+      against System.Memory 4.0.1.2 while the copy on disk is 4.0.5.0, so the
+      service only loads them thanks to the bindingRedirect in app.config.
+      Without this file the index build dies with a manifest-mismatch
+      FileLoadException that surfaces in the UI as "Build error: Could not load
+      file or assembly 'System.Memory'". Travels with the exe, same mechanism.
+    -->
+    <Content Include="..\DocumentLocator.Service\$(ServiceOutputPath)DocumentLocator.Service.exe.config">
+      <Link>DocumentLocator.Service.exe.config</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
   <ItemGroup>
     <None Include="app.config" />
